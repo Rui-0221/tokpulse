@@ -1,0 +1,74 @@
+{
+  "name": "tokpulse",
+  "version": "1.0.0",
+  "description": "Zero-risk, 100% local offline multi-agent token usage & prompt cache analytics with a minimalist Cool/Warm dual-palette dashboard and CLI.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Rui-0221",
+  "homepage": "https://github.com/Rui-0221/tokpulse#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rui-0221/tokpulse.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Rui-0221/tokpulse/issues"
+  },
+  "keywords": [
+    "llm",
+    "ai-agents",
+    "token-usage",
+    "prompt-cache",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "opencode",
+    "gemini-cli",
+    "deepseek",
+    "offline",
+    "local-first",
+    "analytics",
+    "dashboard"
+  ],
+  "files": [
+    "dist",
+    "launcher",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "bin": {
+    "tokpulse": "./dist/server/cli.js"
+  },
+  "scripts": {
+    "dev:server": "tsx watch src/server/cli.ts web --port 4790",
+    "dev:web": "vite",
+    "build:server": "tsc -p tsconfig.server.json && node scripts/copy-data.mjs",
+    "build:web": "vite build",
+    "build": "npm run build:server && npm run build:web",
+    "start": "node --no-warnings=ExperimentalWarning dist/server/cli.js web --port 4790",
+    "models": "node --no-warnings=ExperimentalWarning dist/server/cli.js models",
+    "daily": "node --no-warnings=ExperimentalWarning dist/server/cli.js daily",
+    "sources": "node --no-warnings=ExperimentalWarning dist/server/cli.js sources",
+    "audit-privacy": "node --no-warnings=ExperimentalWarning dist/server/cli.js audit-privacy",
+    "shortcut:win": "powershell -NoProfile -ExecutionPolicy Bypass -File launcher/create-desktop-shortcut.ps1",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit"
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "^2.1.10"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.2",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.2.4"
+  }
+}

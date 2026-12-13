@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN" data-palette="cool">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>TokPulse — 零风控多 Agent Token 与缓存分析</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%232563EB'/%3E%3Cstop offset='55%25' stop-color='%230EA5E9'/%3E%3Cstop offset='100%25' stop-color='%2306B6D4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M6 18.5h4.2l2.6-7.5 4.1 11.5 3.1-7.2 2.2 3.2H26' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+    />
+    <script>
+      // Synchronous pre-paint restore for color-scheme & cool/warm palette (prevents FOUC)
+      (function () {
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        try {
+          var savedTheme = localStorage.getItem('tokpulse:theme');
+          if (meta && (savedTheme === 'dark' || savedTheme === 'light')) {
+            meta.content = savedTheme;
+          }
+          var savedPalette = localStorage.getItem('tokpulse:palette');
+          if (savedPalette === 'warm' || savedPalette === 'cool') {
+            document.documentElement.dataset.palette = savedPalette;
+          }
+        } catch (e) {
+          // Ignore storage restrictions
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/main.tsx"></script>
+  </body>
+</html>

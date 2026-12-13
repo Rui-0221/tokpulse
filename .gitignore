@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Environment & local secrets
+.env
+.env.*
+
+# Editor & test caches
+coverage/
+.vitest/
+.vscode/
+.idea/
