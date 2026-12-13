@@ -45,9 +45,8 @@ export function formatShare(share: number): string {
 
 export function formatDeltaPct(pct: number | null): string | null {
   if (pct === null || !Number.isFinite(pct)) return null;
-  const clamped = Math.max(-999, Math.min(999, pct));
-  const sign = clamped > 0 ? '+' : '';
-  return `${sign}${clamped.toFixed(1)}%`;
+  const sign = pct > 0 ? '+' : '';
+  return `${sign}${pct.toFixed(1)}%`;
 }
 
 export function formatRelativeTime(timestampMs: number): string {

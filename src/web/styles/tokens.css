@@ -50,10 +50,7 @@
   --bg-surface-3: light-dark(#e6eef8, #232836);
   --bg-surface-glass: light-dark(rgba(255, 255, 255, 0.82), rgba(20, 23, 31, 0.82));
   --bg-surface-hover: light-dark(#f4f8ff, #1d2230);
-  --bg-hero-tint: light-dark(
-    linear-gradient(155deg, #ffffff 0%, #f0f7ff 100%),
-    linear-gradient(155deg, #161a24 0%, #141c2b 100%)
-  );
+  --bg-hero-tint: linear-gradient(155deg, light-dark(#ffffff, #161a24) 0%, light-dark(#f0f7ff, #141c2b) 100%);
 
   /* Crisp neutral-tinted text hierarchy (>= 4.5:1 WCAG AA in both themes) */
   --text-primary: light-dark(#0f172a, #f8fafc);
@@ -75,19 +72,10 @@
   --focus-ring: light-dark(#0ea5e9, #38bdf8);
 
   --grad-brand: linear-gradient(135deg, #2563eb 0%, #0ea5e9 55%, #06b6d4 100%);
-  --grad-brand-text: light-dark(
-    linear-gradient(135deg, #1d4ed8 0%, #0284c7 52%, #0891b2 100%),
-    linear-gradient(135deg, #93c5fd 0%, #38bdf8 52%, #5eead4 100%)
-  );
+  --grad-brand-text: linear-gradient(135deg, light-dark(#1d4ed8, #93c5fd) 0%, light-dark(#0284c7, #38bdf8) 52%, light-dark(#0891b2, #5eead4) 100%);
   --grad-hairline: linear-gradient(90deg, #3b82f6 0%, #0ea5e9 50%, #2dd4bf 100%);
-  --grad-ambient-top: light-dark(
-    radial-gradient(ellipse 75% 36% at 18% -8%, rgba(56, 189, 248, 0.16), transparent 70%),
-    radial-gradient(ellipse 68% 36% at 18% -10%, rgba(14, 165, 233, 0.15), transparent 72%)
-  );
-  --grad-ambient-corner: light-dark(
-    radial-gradient(ellipse 56% 36% at 88% -4%, rgba(99, 102, 241, 0.1), transparent 70%),
-    radial-gradient(ellipse 52% 34% at 88% -6%, rgba(99, 102, 241, 0.12), transparent 72%)
-  );
+  --grad-ambient-top: radial-gradient(ellipse 75% 36% at 18% -8%, light-dark(rgba(56, 189, 248, 0.16), rgba(14, 165, 233, 0.15)), transparent 70%);
+  --grad-ambient-corner: radial-gradient(ellipse 56% 36% at 88% -4%, light-dark(rgba(99, 102, 241, 0.1), rgba(99, 102, 241, 0.12)), transparent 70%);
 
   /* SVG Dynamic Gradient Stops (Cool) */
   --svg-primary-1: #38bdf8;
@@ -128,18 +116,9 @@
   --heat-4: light-dark(#1d4ed8, #67e8f9);
 
   /* Shadows */
-  --shadow-card: light-dark(
-    0 1px 2px rgba(15, 23, 42, 0.04), 0 10px 28px -14px rgba(15, 23, 42, 0.1),
-    0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 14px 32px -16px rgba(0, 0, 0, 0.65)
-  );
-  --shadow-card-hover: light-dark(
-    0 4px 12px rgba(15, 23, 42, 0.05), 0 18px 36px -14px rgba(14, 165, 233, 0.16),
-    0 1px 0 rgba(255, 255, 255, 0.08) inset, 0 20px 40px -16px rgba(0, 0, 0, 0.8)
-  );
-  --shadow-dialog: light-dark(
-    0 24px 64px -16px rgba(15, 23, 42, 0.22),
-    0 28px 72px -16px rgba(0, 0, 0, 0.86)
-  );
+  --shadow-card: 0 1px 2px light-dark(rgba(15, 23, 42, 0.04), rgba(255, 255, 255, 0.04)), 0 10px 28px -14px light-dark(rgba(15, 23, 42, 0.1), rgba(0, 0, 0, 0.65));
+  --shadow-card-hover: 0 4px 12px light-dark(rgba(15, 23, 42, 0.05), rgba(255, 255, 255, 0.08)), 0 18px 36px -14px light-dark(rgba(14, 165, 233, 0.16), rgba(0, 0, 0, 0.8));
+  --shadow-dialog: 0 24px 64px -16px light-dark(rgba(15, 23, 42, 0.22), rgba(0, 0, 0, 0.86));
 }
 
 /* ==========================================================================
@@ -152,10 +131,7 @@
   --bg-surface-3: light-dark(#ede2d4, #2f2722);
   --bg-surface-glass: light-dark(rgba(255, 253, 249, 0.85), rgba(28, 23, 20, 0.84));
   --bg-surface-hover: light-dark(#fcf5eb, #28211c);
-  --bg-hero-tint: light-dark(
-    linear-gradient(155deg, #fffdf9 0%, #fef4e6 100%),
-    linear-gradient(155deg, #1f1916 0%, #261b14 100%)
-  );
+  --bg-hero-tint: linear-gradient(155deg, light-dark(#fffdf9, #1f1916) 0%, light-dark(#fef4e6, #261b14) 100%);
 
   --text-primary: light-dark(#1f1610, #fdf7f0);
   --text-secondary: light-dark(#5c493b, #c5b3a3);
@@ -173,19 +149,10 @@
   --focus-ring: light-dark(#ea580c, #fb923c);
 
   --grad-brand: linear-gradient(135deg, #e11d48 0%, #ea580c 48%, #f59e0b 100%);
-  --grad-brand-text: light-dark(
-    linear-gradient(135deg, #be123c 0%, #c2410c 50%, #d97706 100%),
-    linear-gradient(135deg, #fda4af 0%, #fb923c 50%, #fde047 100%)
-  );
+  --grad-brand-text: linear-gradient(135deg, light-dark(#be123c, #fda4af) 0%, light-dark(#c2410c, #fb923c) 50%, light-dark(#d97706, #fde047) 100%);
   --grad-hairline: linear-gradient(90deg, #f43f5e 0%, #f97316 50%, #fbbf24 100%);
-  --grad-ambient-top: light-dark(
-    radial-gradient(ellipse 75% 38% at 16% -8%, rgba(251, 146, 60, 0.16), transparent 72%),
-    radial-gradient(ellipse 68% 36% at 16% -10%, rgba(234, 88, 12, 0.16), transparent 72%)
-  );
-  --grad-ambient-corner: light-dark(
-    radial-gradient(ellipse 56% 36% at 88% -4%, rgba(244, 63, 94, 0.09), transparent 70%),
-    radial-gradient(ellipse 52% 34% at 88% -6%, rgba(245, 158, 11, 0.11), transparent 72%)
-  );
+  --grad-ambient-top: radial-gradient(ellipse 75% 38% at 16% -8%, light-dark(rgba(251, 146, 60, 0.16), rgba(234, 88, 12, 0.16)), transparent 72%);
+  --grad-ambient-corner: radial-gradient(ellipse 56% 36% at 88% -4%, light-dark(rgba(244, 63, 94, 0.09), rgba(245, 158, 11, 0.11)), transparent 70%);
 
   /* SVG Dynamic Gradient Stops (Warm: Amber / Coral / Rose / Olive-Sage) */
   --svg-primary-1: #fbbf24;
@@ -225,12 +192,6 @@
   --heat-3: light-dark(#ea580c, #f97316);
   --heat-4: light-dark(#b91c1c, #fde047);
 
-  --shadow-card: light-dark(
-    0 1px 2px rgba(82, 46, 18, 0.04), 0 10px 28px -14px rgba(120, 62, 22, 0.11),
-    0 1px 0 rgba(253, 224, 185, 0.04) inset, 0 14px 32px -16px rgba(0, 0, 0, 0.65)
-  );
-  --shadow-card-hover: light-dark(
-    0 4px 12px rgba(82, 46, 18, 0.06), 0 18px 36px -14px rgba(234, 88, 12, 0.16),
-    0 1px 0 rgba(253, 224, 185, 0.09) inset, 0 20px 40px -16px rgba(0, 0, 0, 0.8)
-  );
+  --shadow-card: 0 1px 2px light-dark(rgba(82, 46, 18, 0.04), rgba(253, 224, 185, 0.04)), 0 10px 28px -14px light-dark(rgba(120, 62, 22, 0.11), rgba(0, 0, 0, 0.65));
+  --shadow-card-hover: 0 4px 12px light-dark(rgba(82, 46, 18, 0.06), rgba(253, 224, 185, 0.09)), 0 18px 36px -14px light-dark(rgba(234, 88, 12, 0.16), rgba(0, 0, 0, 0.8));
 }

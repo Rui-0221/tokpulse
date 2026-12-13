@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -11,10 +12,10 @@ export function getTokPulseConfigDir(homeDir: string = getHomeDir()): string {
     return path.resolve(process.env.TOKPULSE_CONFIG_DIR.trim());
   }
   if (process.platform === 'win32') {
-    const appData = process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+    const appData = (homeDir === getHomeDir() && process.env.APPDATA) || path.join(homeDir, 'AppData', 'Roaming');
     return path.join(appData, 'tokpulse');
   }
-  const xdg = process.env.XDG_CONFIG_HOME || path.join(homeDir, '.config');
+  const xdg = (homeDir === getHomeDir() && process.env.XDG_CONFIG_HOME) || path.join(homeDir, '.config');
   return path.join(xdg, 'tokpulse');
 }
 
@@ -123,7 +124,7 @@ export function normalizeWorkspace(rawPath?: string | null): {
       : last;
 
   return {
-    key: cleaned.toLowerCase(),
+    key: /^(?:[a-z]:|\/\/)/i.test(cleaned) ? cleaned.toLowerCase() : cleaned,
     label,
   };
 }
@@ -141,6 +142,10 @@ export function parseTimestampMs(raw: unknown): number | null {
     if (/^\d+(\.\d+)?$/.test(trimmed)) {
       return parseTimestampMs(Number(trimmed));
     }
+    // Date.parse normalizes 29 February on non-leap years to the next month.
+    const calendar = /^(\d{4}-\d\d-\d\d)(?:T|\s|$)/.exec(trimmed)?.[1];
+    if (calendar && (!Number.isFinite(Date.parse(calendar)) ||
+        new Date(calendar).toISOString().slice(0, 10) !== calendar)) return null;
     const parsed = Date.parse(trimmed);
     if (Number.isFinite(parsed) && parsed >= 1_577_836_800_000 && parsed <= 4_102_444_800_000) {
       return parsed;
@@ -165,9 +170,9 @@ export function toLocalDateAndHour(timestampMs: number): { date: string; hour: n
 export function writeFileAtomic(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.writeFileSync(tmpPath, content, {encoding:'utf8', flag:'wx', mode:0o600});
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {

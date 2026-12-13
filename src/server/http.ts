@@ -2,16 +2,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AgentId, GroupByStrategy } from '../shared/types.js';
+import type { DashboardPayload } from '../shared/types.js';
+import { parseFilters } from './filters.js';
 import { aggregateDashboard, getModelDetail, type AggregationFilters } from './aggregator.js';
 import { scanAllLocalAgents, type ScanResult } from './scanner.js';
-
-const VALID_GROUPS = new Set<GroupByStrategy>([
-  'client,model',
-  'client,provider,model',
-  'model',
-  'workspace,model',
-]);
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -36,47 +30,7 @@ export interface ServerOptions {
 }
 
 export function isAllowedLoopbackHostHeader(hostHeader?: string): boolean {
-  if (!hostHeader) return true;
-  const trimmed = hostHeader.trim().toLowerCase();
-  // Strip port: handle IPv6 [::1]:4790 and IPv4/hostname localhost:4790
-  let hostname = trimmed;
-  if (trimmed.startsWith('[')) {
-    const close = trimmed.indexOf(']');
-    hostname = close >= 0 ? trimmed.slice(0, close + 1) : trimmed;
-  } else {
-    const colon = trimmed.indexOf(':');
-    hostname = colon >= 0 ? trimmed.slice(0, colon) : trimmed;
-  }
-  return LOOPBACK_HOSTS.has(hostname);
-}
-
-function parseQueryFilters(url: URL): AggregationFilters {
-  const daysRaw = url.searchParams.get('days');
-  let days: number | 'all' | undefined;
-  if (daysRaw === 'all') {
-    days = 'all';
-  } else if (daysRaw && /^\d+$/.test(daysRaw)) {
-    days = Math.max(1, Math.min(3650, Number(daysRaw)));
-  } else {
-    days = 30;
-  }
-
-  const since = url.searchParams.get('since') || undefined;
-  const until = url.searchParams.get('until') || undefined;
-
-  const clientsParam = url.searchParams.get('clients');
-  const clients = clientsParam
-    ? (clientsParam
-        .split(',')
-        .map((c) => c.trim())
-        .filter(Boolean) as AgentId[])
-    : [];
-
-  const groupRaw = url.searchParams.get('groupBy') as GroupByStrategy | null;
-  const groupBy: GroupByStrategy =
-    groupRaw && VALID_GROUPS.has(groupRaw) ? groupRaw : 'client,model';
-
-  return { days, since, until, clients, groupBy };
+  return !!hostHeader && /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(hostHeader);
 }
 
 function setSecurityHeaders(res: http.ServerResponse, isHtml = false): void {
@@ -120,10 +74,13 @@ export function createTokPulseServer(options: ServerOptions = {}): {
   getScan: () => ScanResult;
 } {
   const boundHost = options.host ?? '127.0.0.1';
+  if (!LOOPBACK_HOSTS.has(boundHost)) throw new Error('Loopback hosts only');
   const staticDir = path.resolve(options.staticDir ?? resolveDefaultStaticDir());
 
   let cachedScan: ScanResult | null = null;
+  let latest: {key: string; dashboard: DashboardPayload} | undefined;
   const rescan = (): ScanResult => {
+    latest = undefined;
     cachedScan = scanAllLocalAgents({
       homeDir: options.homeDir,
       useDiskCache: options.useDiskCache ?? true,
@@ -140,16 +97,22 @@ export function createTokPulseServer(options: ServerOptions = {}): {
     }
 
     const method = (req.method ?? 'GET').toUpperCase();
-    const url = new URL(req.url ?? '/', `http://${boundHost}`);
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    } catch {
+      return sendJson(res, 400, {error:'Invalid URL'});
+    }
     const pathname = url.pathname;
 
     if (pathname === '/api/health' && method === 'GET') {
-      sendJson(res, 200, { ok: true, localOnly: true });
+      sendJson(res, 200, { ok: true, localOnly: true, app: 'TokPulse' });
       return;
     }
 
     if (pathname === '/api/privacy' && method === 'GET') {
-      const scan = getScan();
+      let scan: ScanResult;
+      try { scan = getScan(); } catch { return sendJson(res, 500, {error: 'Scan failed'}); }
       sendJson(res, 200, {
         localOnly: true,
         zeroOAuth: true,
@@ -166,47 +129,33 @@ export function createTokPulseServer(options: ServerOptions = {}): {
       return;
     }
 
-    if (pathname === '/api/refresh' && method === 'POST') {
-      try {
-        const fresh = rescan();
-        const filters = parseQueryFilters(url);
-        const payload = aggregateDashboard(fresh, filters, boundHost);
-        sendJson(res, 200, payload);
-      } catch (err) {
-        sendJson(res, 500, { error: err instanceof Error ? err.message : 'Scan failed' });
-      }
-      return;
-    }
-
-    if (pathname === '/api/dashboard' && method === 'GET') {
-      try {
-        const scan = getScan();
-        const filters = parseQueryFilters(url);
-        const payload = aggregateDashboard(scan, filters, boundHost);
-        sendJson(res, 200, payload);
-      } catch (err) {
-        sendJson(res, 500, { error: err instanceof Error ? err.message : 'Aggregation failed' });
-      }
-      return;
-    }
-
-    if (pathname === '/api/model' && method === 'GET') {
+    const refresh = pathname === '/api/refresh';
+    const detail = pathname === '/api/model';
+    if (refresh || detail || pathname === '/api/dashboard') {
+      if (method !== (refresh ? 'POST' : 'GET')) return sendJson(res, 405, {error:'Method not allowed'});
       const key = url.searchParams.get('key');
-      if (!key) {
-        sendJson(res, 400, { error: 'Missing required query parameter: key' });
-        return;
+      if (detail && !key) return sendJson(res, 400, {error:'Missing model key'});
+      let filters: AggregationFilters;
+      try {
+        filters = parseFilters(Object.fromEntries(url.searchParams));
+      } catch (error) {
+        return sendJson(res, 400, {error: error instanceof Error ? error.message : 'Invalid filters'});
       }
       try {
-        const scan = getScan();
-        const filters = parseQueryFilters(url);
-        const detail = getModelDetail(scan, filters, key);
-        if (!detail) {
-          sendJson(res, 404, { error: 'Model group not found for current filters' });
-          return;
+        const scan = refresh ? rescan() : getScan();
+        const queryKey = JSON.stringify(filters);
+        if (detail && key) {
+          // Reuse exactly the snapshot shown to the user, without rebuilding every group on a click.
+          const snapshot = latest?.key === queryKey && latest.dashboard.generatedAt === url.searchParams.get('asOf')
+            ? latest.dashboard : undefined;
+          const result = getModelDetail(scan, filters, key, snapshot);
+          return result ? sendJson(res, 200, result) : sendJson(res, 404, {error:'Model group not found'});
         }
-        sendJson(res, 200, detail);
-      } catch (err) {
-        sendJson(res, 500, { error: err instanceof Error ? err.message : 'Model detail failed' });
+        const dashboard = aggregateDashboard(scan, filters, boundHost);
+        latest = {key: queryKey, dashboard};
+        sendJson(res, 200, dashboard);
+      } catch {
+        sendJson(res, 500, {error:'Local scan or aggregation failed'});
       }
       return;
     }
@@ -254,7 +203,10 @@ export function createTokPulseServer(options: ServerOptions = {}): {
         if (method === 'HEAD') {
           res.end();
         } else {
-          fs.createReadStream(target).pipe(res);
+          const stream = fs.createReadStream(target);
+          stream.on('error', () => res.destroy());
+          res.on('close', () => stream.destroy());
+          stream.pipe(res);
         }
         return true;
       } catch {

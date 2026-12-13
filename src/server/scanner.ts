@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   AGENT_LABELS,
+  sumTokens,
   type AgentId,
   type SourceDiagnostic,
   type UnifiedMessage,
@@ -28,17 +29,54 @@ import {
   writeFileAtomic,
 } from './utils/paths.js';
 
-const SCAN_CACHE_VERSION = 2;
+import { logLines, parseObject } from './utils/log.js';
+import { cleanTitle } from './utils/title.js';
+
+const SCAN_CACHE_VERSION = 6;
+
+function fileSignature(file: string, client: AgentId): string {
+  const paths = [file];
+  if (/\.db$/i.test(file)) paths.push(file + '-wal', file + '-shm');
+  if (client === 'claude') paths.push(file.replace(/\.jsonl$/i, '.meta.json'));
+  return paths.map(p => {
+    const st = fs.statSync(p, {bigint:true, throwIfNoEntry:false});
+    return st ? [st.ino, st.size, st.mtimeNs, st.ctimeNs].join(':') : '-';
+  }).join('|');
+}
+
+function readCodexTitles(root: string) {
+  const titles = new Map<string,string>();
+  const file = path.join(root, 'session_index.jsonl');
+  try {
+    if (!fs.lstatSync(file, {throwIfNoEntry:false})?.isFile()) return titles;
+  } catch { return titles; }
+  for (const line of logLines(file)) {
+    const row = parseObject(line);
+    const title = cleanTitle(row?.thread_name ?? row?.title);
+    if (typeof row?.id === 'string' && title) titles.set(row.id, title);
+  }
+  return titles;
+}
+
+function validMessages(value: unknown, id: AgentId): value is UnifiedMessage[] {
+  return Array.isArray(value) && value.every(m => m?.client === id && typeof m.sessionId === 'string'
+    && typeof m.modelId === 'string' && typeof m.providerId === 'string' && typeof m.rawModelId === 'string'
+    && Number.isFinite(m.timestampMs) && Number.isFinite(m.costUsd) && typeof m.date === 'string'
+    && Number.isInteger(m.hour) && m.hour >= 0 && m.hour < 24
+    && ['input','output','cacheRead','cacheWrite','cacheWrite1h','reasoning']
+      .every(k => Number.isSafeInteger(m.tokens?.[k]) && m.tokens[k] >= 0));
+}
 
 interface CachedFileEntry {
-  mtimeMs: number;
-  size: number;
-  /** Compact serialized records containing strictly numeric usage/model/timestamp metadata (zero prompt text). */
+  signature: string;
+  /** Parsed usage metadata, with one bounded local title per session. */
+  titles: Record<string, string>;
   messages: UnifiedMessage[];
 }
 
 interface DiskScanCache {
   version: number;
+  timeZone?: string;
   files: Record<string, CachedFileEntry>;
 }
 
@@ -73,13 +111,13 @@ function getAppDataRoots(homeDir: string): string[] {
     if (p && !roots.includes(p)) roots.push(p);
   };
   if (process.platform === 'win32') {
-    push(process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'));
-    push(process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local'));
+    push((homeDir === getHomeDir() && process.env.APPDATA) || path.join(homeDir, 'AppData', 'Roaming'));
+    push((homeDir === getHomeDir() && process.env.LOCALAPPDATA) || path.join(homeDir, 'AppData', 'Local'));
   } else if (process.platform === 'darwin') {
     push(path.join(homeDir, 'Library', 'Application Support'));
   } else {
-    push(process.env.XDG_CONFIG_HOME || path.join(homeDir, '.config'));
-    push(process.env.XDG_DATA_HOME || path.join(homeDir, '.local', 'share'));
+    push((homeDir === getHomeDir() && process.env.XDG_CONFIG_HOME) || path.join(homeDir, '.config'));
+    push((homeDir === getHomeDir() && process.env.XDG_DATA_HOME) || path.join(homeDir, '.local', 'share'));
   }
   return roots;
 }
@@ -87,6 +125,7 @@ function getAppDataRoots(homeDir: string): string[] {
 function buildSourceSpecs(homeDir: string): SourceSpec[] {
   const appDataRoots = getAppDataRoots(homeDir);
   const cfgDir = getTokPulseConfigDir(homeDir);
+  const local = homeDir === getHomeDir();
 
   const vscodeGlobalStorageRoots = (extId: string): string[] => {
     const out: string[] = [];
@@ -101,27 +140,27 @@ function buildSourceSpecs(homeDir: string): SourceSpec[] {
   };
 
   const claudeRoots = [
-    ...(process.env.CLAUDE_CONFIG_DIR ? [path.join(process.env.CLAUDE_CONFIG_DIR, 'projects')] : []),
+    ...(local && process.env.CLAUDE_CONFIG_DIR ? [path.join(process.env.CLAUDE_CONFIG_DIR, 'projects')] : []),
     path.join(homeDir, '.claude', 'projects'),
     path.join(homeDir, '.config', 'claude', 'projects'),
   ];
 
-  const codexHome = process.env.CODEX_HOME || path.join(homeDir, '.codex');
+  const codexHome = (local && process.env.CODEX_HOME) || path.join(homeDir, '.codex');
   const codexRoots = [
     path.join(codexHome, 'sessions'),
     path.join(codexHome, 'archived_sessions'),
   ];
 
   const openCodeRoots = [
-    ...(process.env.XDG_DATA_HOME ? [path.join(process.env.XDG_DATA_HOME, 'opencode')] : []),
+    ...(local && process.env.XDG_DATA_HOME ? [path.join(process.env.XDG_DATA_HOME, 'opencode')] : []),
     path.join(homeDir, '.local', 'share', 'opencode'),
     ...(process.platform === 'win32'
-      ? [path.join(process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'), 'opencode')]
+      ? [path.join((homeDir === getHomeDir() && process.env.APPDATA) || path.join(homeDir, 'AppData', 'Roaming'), 'opencode')]
       : []),
   ];
 
   const dshRoots = [
-    ...(process.env.DSH_HOME ? [path.join(process.env.DSH_HOME, 'sessions')] : []),
+    ...(local && process.env.DSH_HOME ? [path.join(process.env.DSH_HOME, 'sessions')] : []),
     path.join(homeDir, '.dsh', 'sessions'),
   ];
 
@@ -143,7 +182,7 @@ function buildSourceSpecs(homeDir: string): SourceSpec[] {
           roots,
           (_fp, name) => {
             const l = name.toLowerCase();
-            return l.endsWith('.jsonl') || l.endsWith('.jsonl.zst');
+            return l.endsWith('.jsonl') || l.endsWith('.jsonl.zst') || l.endsWith('.jsonl.zstd');
           },
         ),
       parseFile: parseCodexFile,
@@ -209,7 +248,7 @@ function buildSourceSpecs(homeDir: string): SourceSpec[] {
         // Within each session directory, keep ONLY the highest schema version (e.g., session.v4 over session.v3/session.jsonl)
         const bestByDir = new Map<string, { file: string; rank: number }>();
         for (const f of all) {
-          const dir = path.dirname(f).toLowerCase();
+          const dir = process.platform === 'win32' ? path.dirname(f).toLowerCase() : path.dirname(f);
           const rank = dshVersionRank(f);
           const cur = bestByDir.get(dir);
           if (!cur || rank > cur.rank) {
@@ -358,11 +397,11 @@ function dedupePaths(paths: string[]): string[] {
   return out;
 }
 
-function loadDiskCache(cachePath: string): DiskScanCache {
+function loadDiskCache(cachePath: string, timeZone: string): DiskScanCache {
   if (!fs.existsSync(cachePath)) return { version: SCAN_CACHE_VERSION, files: {} };
   try {
     const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as DiskScanCache;
-    if (parsed && parsed.version === SCAN_CACHE_VERSION && parsed.files && typeof parsed.files === 'object') {
+    if (parsed && parsed.version === SCAN_CACHE_VERSION && parsed.timeZone === timeZone && parsed.files && typeof parsed.files === 'object') {
       return parsed;
     }
   } catch {
@@ -383,12 +422,13 @@ export function scanAllLocalAgents(options: ScanOptions = {}): ScanResult {
   const cfgDir = getTokPulseConfigDir(homeDir);
   const cachePath = path.join(cfgDir, 'scan-cache-v1.json');
 
-  const diskCache = useDiskCache ? loadDiskCache(cachePath) : { version: SCAN_CACHE_VERSION, files: {} };
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const diskCache = useDiskCache ? loadDiskCache(cachePath, timeZone) : { version: SCAN_CACHE_VERSION, files: {} };
   const nextCacheFiles: Record<string, CachedFileEntry> = {};
 
   const specs = buildSourceSpecs(homeDir);
   const allMessages: UnifiedMessage[] = [];
-  const globalDedup = new Set<string>();
+  const globalDedup = new Map<string,number>();
   const sources: SourceDiagnostic[] = [];
 
   let cacheHitFiles = 0;
@@ -414,69 +454,77 @@ export function scanAllLocalAgents(options: ScanOptions = {}): ScanResult {
       continue;
     }
 
-    const files = spec.discoverFiles(existingRoots);
+    const files = spec.discoverFiles(existingRoots).sort();
+    const codexTitles = spec.id === 'codex' ? readCodexTitles(path.dirname(existingRoots[0]!)) : undefined;
     let filesParsed = 0;
     let filesSkipped = 0;
     let messagesExtracted = 0;
     let duplicatesRemoved = 0;
 
     for (const filePath of files) {
-      let stat: fs.Stats;
+      const cacheKey = spec.id + '::' + (process.platform === 'win32' ? filePath.toLowerCase() : filePath);
+      let rawMessages: UnifiedMessage[];
+      let titles: Record<string,string> = Object.create(null);
       try {
-        stat = fs.statSync(filePath);
+        const signature = useDiskCache ? fileSignature(filePath, spec.id) : '';
+        const cached = diskCache.files[cacheKey];
+        if (cached && cached.signature === signature && cached.titles
+            && Object.values(cached.titles).every(t => typeof t === 'string' && t.length <= 144)
+            && validMessages(cached.messages, spec.id)) {
+          rawMessages = cached.messages;
+          titles = cached.titles;
+          cacheHitFiles++;
+          nextCacheFiles[cacheKey] = cached;
+        } else {
+          rawMessages = spec.parseFile(filePath);
+          reparsedFiles++;
+          // Do not persist a transient empty DB read or the result of a changing file.
+          if (useDiskCache && (rawMessages.length || !/\.db$/i.test(filePath))
+              && signature === fileSignature(filePath, spec.id)) {
+            const messages = rawMessages.map(({sessionTitle, ...message}) => {
+              if (sessionTitle) titles[message.sessionId] = sessionTitle;
+              return message;
+            });
+            nextCacheFiles[cacheKey] = {signature, titles, messages};
+            cacheDirty = true;
+          }
+        }
       } catch {
         filesSkipped++;
         continue;
       }
 
-      const cacheKey = `${spec.id}::${process.platform === 'win32' ? filePath.toLowerCase() : filePath}`;
-      const mtimeMs = Math.floor(stat.mtimeMs);
-      const size = stat.size;
-      const cached = diskCache.files[cacheKey];
-
-      let rawMessages: UnifiedMessage[];
-      if (useDiskCache && cached && cached.mtimeMs === mtimeMs && cached.size === size) {
-        rawMessages = cached.messages;
-        cacheHitFiles++;
-        nextCacheFiles[cacheKey] = cached;
-      } else {
-        try {
-          rawMessages = spec.parseFile(filePath);
-          reparsedFiles++;
-          cacheDirty = true;
-          if (useDiskCache) {
-            nextCacheFiles[cacheKey] = { mtimeMs, size, messages: rawMessages };
-          }
-        } catch {
-          filesSkipped++;
-          continue;
-        }
-      }
-
       filesParsed++;
 
       for (const msg of rawMessages) {
-        if (msg.dedupKey) {
-          if (globalDedup.has(msg.dedupKey)) {
-            duplicatesRemoved++;
-            continue;
-          }
-          globalDedup.add(msg.dedupKey);
+        const previous = msg.dedupKey ? globalDedup.get(msg.dedupKey) : undefined;
+        if (previous !== undefined) {
+          duplicatesRemoved++;
+          const prior = allMessages[previous]!;
+          if (msg.client !== 'claude' || sumTokens(prior.tokens) >= sumTokens(msg.tokens)) continue;
         }
-
         // Price every message using our offline-capable whole-request tiered pricing engine
         const providerReported = msg.costSource === 'provider' && msg.costUsd > 0 ? msg.costUsd : undefined;
-        const est = pricing.estimateCall(msg.modelId, msg.providerId, msg.tokens, providerReported);
+        const est = pricing.estimateCall(msg.rawModelId, msg.providerId, msg.tokens, providerReported);
 
-        allMessages.push({
+        const priced: UnifiedMessage = {
           ...msg,
+          sessionTitle: codexTitles?.get(msg.sessionId) ?? msg.sessionTitle ??
+            (Object.hasOwn(titles, msg.sessionId) ? titles[msg.sessionId] : undefined),
           costUsd: est.costUsd,
           costSource: est.costSource,
           pricingMatchedKey: est.matchedKey,
           grossCacheSavingsUsd: est.grossCacheSavingsUsd,
           netCacheSavingsUsd: est.netCacheSavingsUsd,
-        });
-        messagesExtracted++;
+        };
+        if (previous === undefined) {
+          if (msg.dedupKey) globalDedup.set(msg.dedupKey, allMessages.length);
+          allMessages.push(priced);
+          messagesExtracted++;
+        } else {
+          priced.sessionTitle ??= allMessages[previous]!.sessionTitle;
+          allMessages[previous] = priced;
+        }
       }
     }
 
@@ -510,12 +558,12 @@ export function scanAllLocalAgents(options: ScanOptions = {}): ScanResult {
     notes: 'Cursor does not store token ledgers locally. To include Cursor safely, export CSV from Cursor Web Dashboard into imports/cursor/.',
   });
 
-  // Persist compact numeric scan cache atomically
+  // Persist compact metadata scan cache atomically
   if (useDiskCache && (cacheDirty || Object.keys(nextCacheFiles).length !== Object.keys(diskCache.files).length)) {
     try {
       writeFileAtomic(
         cachePath,
-        JSON.stringify({ version: SCAN_CACHE_VERSION, files: nextCacheFiles }),
+        JSON.stringify({ version: SCAN_CACHE_VERSION, timeZone, files: nextCacheFiles }),
       );
     } catch {
       // Cache write failure is non-fatal
@@ -523,7 +571,7 @@ export function scanAllLocalAgents(options: ScanOptions = {}): ScanResult {
   }
 
   // Sort deterministically by timestamp ascending
-  allMessages.sort((a, b) => a.timestampMs - b.timestampMs);
+  allMessages.sort((a, b) => a.timestampMs - b.timestampMs || a.client.localeCompare(b.client) || a.sessionId.localeCompare(b.sessionId));
 
   return {
     messages: allMessages,

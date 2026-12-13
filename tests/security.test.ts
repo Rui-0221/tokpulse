@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTokPulseServer, isAllowedLoopbackHostHeader } from '../src/server/http.js';
+import { scanAllLocalAgents } from '../src/server/scanner.js';
+import { aggregateDashboard } from '../src/server/aggregator.js';
 import { escapeCsvCell } from '../src/web/utils/format.js';
 
 function collectSourceFiles(dir: string): string[] {
@@ -107,4 +109,18 @@ describe('Zero-Risk Security & Anti-风控 Invariants', () => {
     expect(escapeCsvCell('@evil')).toBe("'@evil");
     expect(escapeCsvCell('normal-model')).toBe('normal-model');
   });
+});
+
+it('never invokes fetch on a passive scan or aggregation and only defines one explicit public download', () => {
+  const request = vi.fn(() => { throw Error('Network disabled for this test'); });
+  vi.stubGlobal('fetch', request);
+  try {
+    const homeDir = path.join(process.cwd(), 'tests', '__nonexistent_home__');
+    const scan = scanAllLocalAgents({homeDir,useDiskCache:false});
+    aggregateDashboard(scan,{days:1});
+    expect(request).not.toHaveBeenCalled();
+    const files = collectSourceFiles(path.join(process.cwd(),'src/server'));
+    const fetchSites = files.flatMap(f => fs.readFileSync(f,'utf8').match(/\bfetch\s*\(\w+/g) ?? []);
+    expect(fetchSites).toEqual(['fetch(PUBLIC_LITELLM_URL']);
+  } finally { vi.unstubAllGlobals(); }
 });

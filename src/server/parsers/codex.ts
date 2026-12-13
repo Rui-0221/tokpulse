@@ -8,12 +8,12 @@ import {
   safeNonNegInt,
   toLocalDateAndHour,
 } from '../utils/paths.js';
-import { decompressZstdAllFrames, isZstdBuffer } from '../utils/zstd.js';
 
-const MAX_FILE_BYTES = 128 * 1024 * 1024;
-const MAX_LINE_CHARS = 16 * 1024 * 1024;
+import { logLines, parseObject } from '../utils/log.js';
+import { SessionTitle } from '../utils/title.js';
 
 interface CodexCumulative {
+  hasCache: boolean;
   input: number;
   output: number;
   cached: number;
@@ -29,10 +29,12 @@ function readCodexUsage(u: Record<string, unknown> | undefined): CodexCumulative
     u.cached_input_tokens != null ||
     u.cache_read_input_tokens != null ||
     u.cache_write_input_tokens != null ||
+    u.cache_creation_input_tokens != null ||
     u.reasoning_output_tokens != null;
   if (!hasAny) return null;
 
   return {
+    hasCache: u.cached_input_tokens != null || u.cache_read_input_tokens != null,
     input: safeNonNegInt(u.input_tokens),
     output: safeNonNegInt(u.output_tokens),
     cached: Math.max(
@@ -59,6 +61,7 @@ function subtractCumulative(curr: CodexCumulative, prev: CodexCumulative): Codex
     return null;
   }
   return {
+    hasCache: curr.hasCache && prev.hasCache,
     input: curr.input - prev.input,
     output: curr.output - prev.output,
     cached: curr.cached - prev.cached,
@@ -122,21 +125,8 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
   } catch {
     return [];
   }
-  if (!stat.isFile() || stat.size === 0 || stat.size > MAX_FILE_BYTES) return [];
-
-  let text: string;
-  try {
-    const rawBuf = fs.readFileSync(filePath);
-    if (isZstdBuffer(rawBuf)) {
-      const dec = decompressZstdAllFrames(rawBuf);
-      text = dec.buffer.toString('utf8');
-    } else {
-      text = rawBuf.toString('utf8');
-    }
-  } catch {
-    return [];
-  }
-
+  if (!stat.isFile() || stat.size === 0) return [];
+  const title = new SessionTitle();
   const fallbackTs = stat.mtimeMs > 0 ? Math.floor(stat.mtimeMs) : Date.now();
   const baseName = path.basename(filePath).replace(/\.jsonl(\.zst|\.zstd)?$/i, '');
   let sessionId = baseName || 'unknown';
@@ -169,7 +159,7 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
     const total = norm.input + norm.output + norm.cacheRead + norm.cacheWrite + norm.reasoning;
     if (total === 0) return;
 
-    const effectiveRaw = rawModel && !isPlaceholderOrSyntheticModel(rawModel) ? rawModel : 'gpt-5-codex';
+    const effectiveRaw = rawModel && !isPlaceholderOrSyntheticModel(rawModel) ? rawModel : 'unknown';
     const modelId = normalizeModelId(effectiveRaw);
     const providerId = inferProviderFromModel(modelId, modelProvider);
     const { date, hour } = toLocalDateAndHour(tsMs);
@@ -184,7 +174,7 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
       date,
       hour,
       tokens: norm,
-      cacheDataComplete: true,
+      cacheDataComplete: delta.hasCache,
       costUsd: 0,
       costSource: 'unpriced',
       agentRole,
@@ -204,22 +194,37 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
     emitCall(rec.usage, rec.tsMs, rec.model, key);
   };
 
-  const lines = text.split(/\r?\n/);
-  for (const rawLine of lines) {
-    if (!rawLine || rawLine.length > MAX_LINE_CHARS) continue;
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(rawLine) as Record<string, unknown>;
-    } catch {
-      continue;
+  let replay = false;
+  let forkStart = 0;
+  let ordinal = -1;
+  let historyBoundary = 0;
+  let epoch = 0;
+  for (const rawLine of logLines(filePath)) {
+    ordinal++;
+    if (historyBoundary) {
+      if (ordinal < historyBoundary) continue;
+      sawPostForkUserOrTask = true;
     }
-
+    // Ignore bulky tool results once the task title is known.
+    const head = rawLine.slice(0, 256);
+    if (head.includes('"response_item"') && (title.value || head.includes('"function_call_output"')
+      || head.includes('"custom_tool_call_output"') || head.includes('"reasoning"'))) continue;
+    const entry = parseObject(rawLine);
+    if (!entry) continue;
     const entryType = typeof entry.type === 'string' ? entry.type : '';
     const payload = (entry.payload as Record<string, unknown> | undefined) ?? {};
     const payloadType = typeof payload.type === 'string' ? payload.type : '';
     const tsMs = parseTimestampMs(entry.timestamp) ?? fallbackTs;
 
     if (entryType === 'session_meta') {
+      // Fork rollouts may embed a second session_meta belonging to the parent.
+      if (isForked && payload.id !== sessionId) { replay = true; continue; }
+      historyBoundary = payload.forked_from_id ? safeNonNegInt(payload.subagent_history_start_ordinal) : 0;
+      if (typeof payload.agent_path === 'string') {
+        const task = payload.agent_path.split('/').at(-1);
+        if (task && task !== 'root') title.set('子任务 · ' + task.replaceAll('_', ' '));
+      }
+      title.set(payload.thread_name ?? payload.title);
       if (typeof payload.id === 'string' && payload.id.trim()) {
         sessionId = payload.id.trim();
       }
@@ -233,6 +238,7 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
       }
       if (typeof payload.forked_from_id === 'string' && payload.forked_from_id.trim()) {
         isForked = true;
+        forkStart = parseTimestampMs(payload.timestamp ?? entry.timestamp) ?? 0;
       }
       agentRole = inferCodexAgentRole(
         payload.source,
@@ -242,12 +248,28 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
     }
 
     // Track model changes across turn_context, world_state, thread_settings_applied
+    if (isForked && !historyBoundary) {
+      if (payloadType === 'task_started') {
+        const started = parseTimestampMs(payload.started_at) ?? tsMs;
+        replay = started < Math.floor(forkStart / 1000) * 1000;
+      }
+      if (entryType === 'token_usage_record' && payload.thread_id === sessionId) {
+        replay = false;
+        sawPostForkUserOrTask = true;
+      }
+      if (replay || tsMs < forkStart) continue;
+    }
+    if (entryType === 'response_item' && payload.role === 'user') {
+      title.user(payload.content);
+      if (title.value) sawPostForkUserOrTask = true;
+      continue;
+    }
     if (entryType === 'turn_context') {
       const m =
         (typeof payload.model === 'string' && payload.model) ||
         (typeof payload.model_name === 'string' && payload.model_name) ||
         ((payload.model_info as Record<string, unknown> | undefined)?.slug as string | undefined);
-      if (m && m.trim()) currentModel = m.trim();
+      if (typeof m === 'string' && m.trim()) currentModel = m.trim();
       if (typeof payload.cwd === 'string' && !workspaceKey) {
         const ws = normalizeWorkspace(payload.cwd);
         workspaceKey = ws.key;
@@ -271,6 +293,7 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
     }
 
     if (entryType === 'event_msg' && (payloadType === 'task_started' || payloadType === 'user_message')) {
+      if (payloadType === 'user_message') title.user(payload.message);
       if (isForked) {
         // Real human message or new task marks end of replayed parent history
         const msgText = typeof payload.message === 'string' ? payload.message.trim() : '';
@@ -305,7 +328,7 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
       const info = payload.info as Record<string, unknown> | undefined;
       if (!info || typeof info !== 'object') continue;
 
-      const infoModel =
+      let infoModel =
         (typeof info.model === 'string' && info.model.trim()) ||
         (typeof info.model_name === 'string' && info.model_name.trim()) ||
         (typeof payload.model === 'string' && payload.model.trim()) ||
@@ -340,6 +363,7 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
           if (sub) {
             delta = sub;
           } else {
+            epoch++;
             // Cumulative counter reset (e.g., new sub-turn or compaction reset): fall back to lastUsage or totalUsage
             delta = lastUsage ?? totalUsage;
           }
@@ -347,7 +371,7 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
           delta = lastUsage ?? totalUsage;
         }
         prevTotal = totalUsage;
-        dedupSuffix = `cum:${totalUsage.input}:${totalUsage.output}:${totalUsage.cached}:${totalUsage.cacheWrite}:${totalUsage.reasoning}`;
+        dedupSuffix = `cum:${epoch}:${totalUsage.input}:${totalUsage.output}:${totalUsage.cached}:${totalUsage.cacheWrite}:${totalUsage.reasoning}`;
       } else if (lastUsage) {
         turnCounter += 1;
         delta = lastUsage;
@@ -362,7 +386,13 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
         pendingUsageRecord.usage.input === delta.input &&
         pendingUsageRecord.usage.output === delta.output
       ) {
+        infoModel = pendingUsageRecord.model || infoModel;
+        if (pendingUsageRecord.usage.hasCache && !delta.hasCache) delta = pendingUsageRecord.usage;
         if (pendingUsageRecord.responseId) {
+          if (seenResponseIds.has(pendingUsageRecord.responseId)) {
+            pendingUsageRecord = null;
+            continue;
+          }
           seenResponseIds.add(pendingUsageRecord.responseId);
           dedupSuffix = `resp:${pendingUsageRecord.responseId}`;
         }
@@ -376,5 +406,5 @@ export function parseCodexFile(filePath: string): UnifiedMessage[] {
   }
 
   flushPendingRecord();
-  return messages;
+  return title.apply(messages);
 }

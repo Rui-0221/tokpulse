@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import type { AgentId, GroupByStrategy } from '../shared/types.js';
+import { parseFilters } from './filters.js';
 import { aggregateDashboard } from './aggregator.js';
 import { createTokPulseServer } from './http.js';
 import { PricingEngine } from './pricing/engine.js';
@@ -59,35 +59,16 @@ function parseFlags(argv: string[]): {
   return { command, flags };
 }
 
-function parseFiltersFromFlags(flags: Record<string, string | boolean>) {
-  const daysRaw = typeof flags.days === 'string' ? flags.days : undefined;
-  const days: number | 'all' =
-    daysRaw === 'all' ? 'all' : daysRaw && /^\d+$/.test(daysRaw) ? Number(daysRaw) : 30;
-  const since = typeof flags.since === 'string' ? flags.since : undefined;
-  const until = typeof flags.until === 'string' ? flags.until : undefined;
-  const clients =
-    typeof flags.client === 'string'
-      ? (flags.client
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean) as AgentId[])
-      : [];
-  const groupBy = (
-    typeof flags['group-by'] === 'string' ? flags['group-by'] : 'client,model'
-  ) as GroupByStrategy;
-
-  return { days, since, until, clients, groupBy };
-}
-
 function printHelp(): void {
   console.log(`
 TokPulse — Zero-Risk Multi-Agent Token & Prompt Cache Analytics (100% Local Offline)
 
 Usage:
   tokpulse web [--port 4790] [--host 127.0.0.1]     Launch local web dashboard (strictly loopback)
-  tokpulse models [--days 30|all] [--group-by client,model|client,provider,model|model|workspace,model]
+  tokpulse models [--days 1|7|30|90|all] [--group-by client,model|client,provider,model|model|workspace,model]
                   [--client claude,codex,...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]
-  tokpulse daily  [--days 30|all] [--client ...] [--json]
+  tokpulse daily  [--days 1|7|30|90|all] [--client ...] [--json]
+  1D = local midnight to now, by hour. Compared with yesterday through the same clock time.
   tokpulse sources [--no-cache] [--json]            Show discovered local sources & zero-risk status
   tokpulse audit-privacy                            Print verifiable zero-risk & privacy manifest
   tokpulse refresh-pricing                          Opt-in fetch of public LiteLLM JSON (no credentials)
@@ -122,7 +103,7 @@ async function main(): Promise<void> {
         'Zero private quota-endpoint polling (Anthropic OAuth usage & Google Cloud Code endpoints never called)',
         'Zero process inspection, zero CSRF sniffing, zero Connect-RPC probing',
         'Zero IDE/CLI hook or settings mutations',
-        'Strict read-only SQLite (PRAGMA query_only = ON, busy_timeout = 1000ms)',
+        'Strict read-only SQLite (PRAGMA query_only = ON, busy_timeout = 0)',
         'Loopback-only HTTP server (127.0.0.1) with Host header DNS-rebinding guard',
         'Opt-in pricing refresh strictly allowlisted to public LiteLLM GitHub JSON',
       ],
@@ -140,17 +121,21 @@ async function main(): Promise<void> {
       return;
     }
 
-    const { server, rescan } = createTokPulseServer({ port, host, useDiskCache });
-    const initial = rescan();
+    const { server } = createTokPulseServer({ port, host, useDiskCache });
+    server.on('error', err => {
+      console.error('TokPulse could not start: ' + sanitizeTerminal(err.message));
+      process.exitCode = 1;
+    });
+    // Bind first so health checks and the loading shell work during a cold start.
     server.listen(port, host, () => {
-      const activeCount = initial.sources.filter((s) => s.status === 'active').length;
       console.log(
-        `TokPulse listening at http://${host}:${port} (100% local · ${initial.messages.length.toLocaleString()} calls across ${activeCount} agents · scanned in ${initial.scanDurationMs}ms)`,
+        `TokPulse listening at http://${host === '::1' ? '[::1]' : host}:${port} (100% local · scans on first dashboard request)`,
       );
     });
     return;
   }
 
+  const filters = parseFilters({...flags, clients: flags.client, groupBy: flags['group-by']});
   const scan = scanAllLocalAgents({ useDiskCache });
 
   if (command === 'sources') {
@@ -172,25 +157,28 @@ async function main(): Promise<void> {
     return;
   }
 
-  const filters = parseFiltersFromFlags(flags);
   const payload = aggregateDashboard(scan, filters);
 
+  const hourly = payload.filters.granularity === 'hour';
+  const windowLabel = hourly ? payload.filters.since + ' · hourly (local)' :
+    payload.filters.since || payload.filters.until ? [payload.filters.since, payload.filters.until].join(' … ') : 'All Time';
   if (command === 'daily') {
     if (asJson) {
       console.log(JSON.stringify(payload.timeline, null, 2));
       return;
     }
     console.log(
-      `\nTokPulse Daily Cadence (${payload.filters.days === 'all' ? 'All Time' : `Last ${payload.filters.days}d`})\n`,
+      `\nTokPulse Cadence (${windowLabel})\n`,
     );
     console.log(
-      `${'Date'.padEnd(12)} ${'Fresh In'.padStart(10)} ${'Cache Rd'.padStart(10)} ${'Cache Wr'.padStart(10)} ${'Out+Reas'.padStart(10)} ${'Hit %'.padStart(7)} ${'Cost'.padStart(10)}`,
+      `${'Local time'.padEnd(16)} ${'Fresh In'.padStart(10)} ${'Cache Rd'.padStart(10)} ${'Cache Wr'.padStart(10)} ${'Out+Reas'.padStart(10)} ${'Hit %'.padStart(7)} ${'Cost'.padStart(10)}`,
     );
     console.log('-'.repeat(76));
     for (const d of payload.timeline) {
-      if (d.totalTokens === 0) continue;
+      if (!hourly && d.totalTokens === 0) continue;
+      const label = d.hour === undefined ? d.date : d.date + ' ' + String(d.hour).padStart(2, '0') + ':00';
       console.log(
-        `${d.date.padEnd(12)} ${fmtTokens(d.input).padStart(10)} ${fmtTokens(d.cacheRead).padStart(10)} ${fmtTokens(d.cacheWrite).padStart(10)} ${fmtTokens(d.output + d.reasoning).padStart(10)} ${fmtHitRate(d.cacheHitRate).padStart(7)} ${fmtUsd(d.costUsd).padStart(10)}`,
+        `${label.padEnd(16)} ${fmtTokens(d.input).padStart(10)} ${fmtTokens(d.cacheRead).padStart(10)} ${fmtTokens(d.cacheWrite).padStart(10)} ${fmtTokens(d.output + d.reasoning).padStart(10)} ${fmtHitRate(d.cacheHitRate).padStart(7)} ${fmtUsd(d.costUsd).padStart(10)}`,
       );
     }
     return;
@@ -203,16 +191,16 @@ async function main(): Promise<void> {
   }
 
   console.log(
-    `\nTokPulse Breakdown · Group: ${payload.filters.groupBy} · Window: ${payload.filters.days === 'all' ? 'All Time' : `${payload.filters.days}d`} · Scanned in ${payload.scanDurationMs}ms (0 outbound requests)\n`,
+    `\nTokPulse Breakdown · Group: ${payload.filters.groupBy} · Window: ${windowLabel} · Scanned in ${payload.scanDurationMs}ms (0 outbound requests)\n`,
   );
   console.log(
-    `${'Agent'.padEnd(18)} ${'Model'.padEnd(32)} ${'Fresh In'.padStart(9)} ${'Cache Rd'.padStart(9)} ${'Cache Wr'.padStart(9)} ${'Output'.padStart(9)} ${'Hit %'.padStart(7)} ${'Reuse'.padStart(6)} ${'Cost'.padStart(10)}`,
+    `${(filters.groupBy === 'workspace,model' ? 'Workspace' : 'Agent').padEnd(18)} ${'Model'.padEnd(32)} ${'Fresh In'.padStart(9)} ${'Cache Rd'.padStart(9)} ${'Cache Wr'.padStart(9)} ${'Output'.padStart(9)} ${'Hit %'.padStart(7)} ${'Reuse'.padStart(6)} ${'Cost'.padStart(10)}`,
   );
   console.log('-'.repeat(118));
   for (const r of payload.rows) {
     const reuse = r.cacheMetrics.reuseMultiplier ? `${r.cacheMetrics.reuseMultiplier.toFixed(1)}x` : '  N/A';
     console.log(
-      `${sanitizeTerminal(r.clientLabel).slice(0, 17).padEnd(18)} ${sanitizeTerminal(r.modelId).slice(0, 31).padEnd(32)} ${fmtTokens(r.tokens.input).padStart(9)} ${fmtTokens(r.tokens.cacheRead).padStart(9)} ${fmtTokens(r.tokens.cacheWrite).padStart(9)} ${fmtTokens(r.tokens.output + r.tokens.reasoning).padStart(9)} ${fmtHitRate(r.cacheMetrics.hitRate).padStart(7)} ${reuse.padStart(6)} ${fmtUsd(r.costUsd).padStart(10)}`,
+      `${sanitizeTerminal(r.workspaceLabel ?? r.clientLabel).slice(0, 17).padEnd(18)} ${sanitizeTerminal(filters.groupBy === 'client,provider,model' ? r.providerId + '/' + r.modelId : r.modelId).slice(0, 31).padEnd(32)} ${fmtTokens(r.tokens.input).padStart(9)} ${fmtTokens(r.tokens.cacheRead).padStart(9)} ${fmtTokens(r.tokens.cacheWrite).padStart(9)} ${fmtTokens(r.tokens.output + r.tokens.reasoning).padStart(9)} ${fmtHitRate(r.cacheMetrics.hitRate).padStart(7)} ${reuse.padStart(6)} ${fmtUsd(r.costUsd).padStart(10)}`,
     );
   }
   console.log('-'.repeat(118));

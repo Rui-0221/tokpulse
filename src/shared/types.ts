@@ -71,6 +71,7 @@ export interface UnifiedMessage {
   rawModelId: string;
   providerId: string;
   sessionId: string;
+  sessionTitle?: string;
   timestampMs: number;
   date: string;
   hour: number;
@@ -129,6 +130,8 @@ export interface BreakdownRow {
 }
 
 export interface TimelineBucket {
+  /** Local wall-clock hour on a single-day axis, absent for daily buckets. */
+  hour?: number;
   date: string;
   input: number;
   cacheRead: number;
@@ -151,6 +154,7 @@ export interface HourlyBucket {
 }
 
 export interface HeatmapDay {
+  hour?: number;
   date: string;
   tokens: number;
   costUsd: number;
@@ -161,6 +165,7 @@ export interface HeatmapDay {
 
 export interface SessionSummary {
   sessionId: string;
+  sessionTitle?: string;
   client: AgentId;
   clientLabel: string;
   models: string[];
@@ -190,6 +195,12 @@ export interface SourceDiagnostic {
 }
 
 export interface PeriodDelta {
+  savingsUsdDiff: number;
+  callsDiff: number;
+  sessionsDiff: number;
+  agentsDiff: number;
+  modelsDiff: number;
+  reuseDiff: number | null;
   tokensPct: number | null;
   costPct: number | null;
   hitRateDiff: number | null;
@@ -229,6 +240,7 @@ export interface DashboardPayload {
   reparsedFiles: number;
   privacyGuarantee: PrivacyGuarantee;
   filters: {
+    granularity: 'hour' | 'day';
     days: number | 'all';
     since?: string;
     until?: string;

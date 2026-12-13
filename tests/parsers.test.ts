@@ -22,6 +22,7 @@ function makeTmpDir(): string {
 }
 
 afterEach(() => {
+  if (process.env.TOKPULSE_KEEP_ARTIFACTS) return;
   for (const d of tmpDirs.splice(0)) {
     fs.rmSync(d, { recursive: true, force: true });
   }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import {
   CaretDown,
   CaretUp,
@@ -20,6 +20,7 @@ import {
 
 interface BreakdownTableProps {
   rows: BreakdownRow[];
+  days: number | 'all';
   groupBy: GroupByStrategy;
   palette: PaletteChoice;
   onChangeGroupBy: (g: GroupByStrategy) => void;
@@ -46,6 +47,7 @@ const GROUP_OPTIONS: Array<{ value: GroupByStrategy; label: string }> = [
 const textCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 function MiniSparkline({ points }: { points: number[] }) {
+  const gradient = useId();
   const max = Math.max(1, ...points);
   const w = 68;
   const h = 22;
@@ -62,12 +64,12 @@ function MiniSparkline({ points }: { points: number[] }) {
   return (
     <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
       <defs>
-        <linearGradient id="tpSparkArea" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" style={{ stopColor: 'var(--svg-primary-1)', stopOpacity: 0.34 }} />
           <stop offset="100%" style={{ stopColor: 'var(--svg-primary-3)', stopOpacity: 0 }} />
         </linearGradient>
       </defs>
-      <path d={area} fill="url(#tpSparkArea)" />
+      <path d={area} fill={`url(#${gradient})`} />
       <path
         d={path}
         fill="none"
@@ -82,11 +84,13 @@ function MiniSparkline({ points }: { points: number[] }) {
 
 export function BreakdownTable({
   rows,
+  days,
   groupBy,
   palette,
   onChangeGroupBy,
   onSelectRow,
 }: BreakdownTableProps) {
+  const rhythm = days === 1 ? '分时节律' : days === 'all' ? '近 14 天' : days + 'D 节律';
   const [query, setQuery] = useState('');
   const [sortField, setSortField] = useState<SortField>('cost');
   const [sortDir, setSortDir] = useState<'ascending' | 'descending'>('descending');
@@ -113,7 +117,8 @@ export function BreakdownTable({
           (r) =>
             r.modelId.toLowerCase().includes(q) ||
             r.clientLabel.toLowerCase().includes(q) ||
-            r.providerId.toLowerCase().includes(q) ||
+            r.providers.some(p => p.toLowerCase().includes(q)) ||
+            r.clients.some(c => c.includes(q)) ||
             (r.workspaceLabel && r.workspaceLabel.toLowerCase().includes(q)) ||
             r.rawModels.some((m) => m.toLowerCase().includes(q)),
         )
@@ -173,7 +178,7 @@ export function BreakdownTable({
       lines.push(
         [
           groupBy === 'workspace,model' ? (r.workspaceLabel ?? 'Unscoped') : r.clientLabel,
-          r.providerId,
+          r.providers.join(' / '),
           r.modelId,
           r.tokens.input,
           r.tokens.cacheRead,
@@ -196,7 +201,7 @@ export function BreakdownTable({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `tokpulse-${groupBy.replace(/,/g, '-')}.csv`;
+    a.download = `tokpulse-${days === 'all' ? 'all' : days + 'd'}-${groupBy.replace(/,/g, '-')}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -218,10 +223,10 @@ export function BreakdownTable({
       <div className="table-toolbar">
         <div className="panel-title-group">
           <h2 id="breakdown-heading" className="panel-title">
-            Agent × 模型明细拆解
+            {GROUP_OPTIONS.find(o => o.value === groupBy)?.label}明细拆解
           </h2>
           <p className="panel-subtitle">
-            共 {filteredAndSorted.length} 行 · 点击任意行查看该模型的原始 ID、按日曲线与重度会话
+            共 {filteredAndSorted.length} 行 · 点击任意行查看该模型的原始 ID、{days === 1 ? '分时' : '按日'}趋势与关联会话
           </p>
         </div>
 
@@ -262,6 +267,19 @@ export function BreakdownTable({
             <span>CSV</span>
           </button>
         </div>
+      </div>
+
+      <div className="narrow-sort">
+        <select aria-label="明细排序字段" value={sortField}
+          onChange={e => handleSort(e.target.value as SortField, e.target.selectedOptions[0]!.text)}>
+          {Object.entries({client:firstColLabel, model:'模型', input:'新鲜输入', cacheRead:'缓存读取',
+            cacheWrite:'缓存写入', output:'输出', hitRate:'缓存命中', cost:'估算成本'}).map(([field,label]) => (
+            <option key={field} value={field}>{label}</option>
+          ))}
+        </select>
+        <button className="icon-btn" type="button" onClick={() => handleSort(sortField, '当前列')}>
+          {sortDir === 'ascending' ? '升序 ↑' : '降序 ↓'}
+        </button>
       </div>
 
       {/* Polite live region for accessible sort status announcements */}
@@ -380,7 +398,7 @@ export function BreakdownTable({
                 </button>
               </th>
               <th scope="col">
-                <span className="th-plain">14D 节律</span>
+                <span className="th-plain">{rhythm}</span>
               </th>
               <th
                 scope="col"
@@ -453,8 +471,8 @@ export function BreakdownTable({
                         <span className="model-name">{row.modelId}</span>
                         <span className="model-sub">
                           {groupBy === 'client,provider,model'
-                            ? `${row.providerId} · ${row.messageCount.toLocaleString()} 次调用`
-                            : `${row.providerId} · ${row.sessionCount} 会话 · ${row.messageCount.toLocaleString()} 次`}
+                            ? `${row.providers.join(' / ')} · ${row.messageCount.toLocaleString()} 次调用`
+                            : `${row.providers.join(' / ')} · ${row.sessionCount} 会话 · ${row.messageCount.toLocaleString()} 次`}
                         </span>
                       </div>
                     </td>
@@ -515,7 +533,7 @@ export function BreakdownTable({
                       </span>
                     </td>
 
-                    <td data-label="14D 节律">
+                    <td data-label={rhythm}>
                       <MiniSparkline points={row.dailySparkline} />
                     </td>
 
@@ -526,6 +544,7 @@ export function BreakdownTable({
                             ? '未定价'
                             : formatUsd(row.costUsd)}
                         </span>
+                        {row.unpricedMessages > 0 && row.costSource !== 'unpriced' && <small>{row.unpricedMessages} 次未定价</small>}
                         {row.cacheMetrics.netCacheSavingsUsd >= 0.01 && (
                           <span className="cost-savings">
                             省 {formatUsd(row.cacheMetrics.netCacheSavingsUsd)}

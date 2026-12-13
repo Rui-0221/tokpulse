@@ -12,6 +12,8 @@ import {
 } from '../utils/protobuf.js';
 import { sqliteTableExists, withReadOnlySqlite } from '../utils/sqlite.js';
 
+import { SessionTitle } from '../utils/title.js';
+
 const ROUTING_LABELS = new Set(['gemini-default', 'auto']);
 
 const DISPLAY_LABEL_FALLBACKS: Record<string, string> = {
@@ -54,7 +56,7 @@ export function parseAntigravityDb(
     return [];
   }
 
-  const sessionId = path.basename(dbPath, '.db') || 'unknown';
+  const sessionId = path.basename(dbPath, path.extname(dbPath)) || 'unknown';
 
   const result = withReadOnlySqlite(dbPath, (db) => {
     if (!sqliteTableExists(db, 'gen_metadata')) {
@@ -62,6 +64,7 @@ export function parseAntigravityDb(
     }
 
     // 1. Read session-level created-at & workspace URI from `trajectory_metadata_blob`
+    const title = new SessionTitle();
     let sessionFallbackMs = mtimeMs > 0 ? mtimeMs : Date.now();
     let workspaceKey: string | undefined;
     let workspaceLabel: string | undefined;
@@ -75,6 +78,8 @@ export function parseAntigravityDb(
           const blob = Buffer.from(metaRow.data);
           const created = decodeProtoTimestampMs(getProtoMessage(blob, 2));
           if (created && created > 0) sessionFallbackMs = created;
+          const task = getProtoMessage(blob, 8);
+          if (task) title.set(getProtoString(task, 2));
           const folder = getProtoMessage(blob, 1);
           const uri = folder ? getProtoString(folder, 1) : null;
           if (uri) {
@@ -92,10 +97,22 @@ export function parseAntigravityDb(
     const tsByResponseId = new Map<string, number>();
     const tsByGenIdx = new Map<number, number>();
     if (sqliteTableExists(db, 'steps')) {
+      if (!title.value) {
+        try {
+          // Step 14 contains the user's request at step_payload.19.2. Never use generated output.
+          const rows = db.prepare('SELECT step_payload FROM steps WHERE step_type = 14 ORDER BY idx LIMIT 8');
+          for (const row of rows.iterate()) {
+            if (!(row.step_payload instanceof Uint8Array)) continue;
+            const user = getProtoMessage(Buffer.from(row.step_payload), 19);
+            if (user) title.user(getProtoString(user, 2));
+            if (title.value) break;
+          }
+        } catch { /* Older schemas may omit step_payload. */ }
+      }
       try {
         const stepRows = db
           .prepare('SELECT metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL')
-          .all() as Array<{ metadata?: Uint8Array }>;
+          .iterate() as Iterable<{ metadata?: Uint8Array }>;
         for (const sr of stepRows) {
           if (!sr.metadata) continue;
           const blob = Buffer.from(sr.metadata);
@@ -114,15 +131,14 @@ export function parseAntigravityDb(
     }
 
     // 3. Buffer `gen_metadata` blobs so missing #19 responseModel rows can recover from siblings
-    const genRows = db
-      .prepare('SELECT idx, data FROM gen_metadata ORDER BY idx')
-      .all() as Array<{ idx?: number; data?: Uint8Array }>;
+    const generations = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx');
+    const genRows = () => generations.iterate() as Iterable<{ idx?: number; data?: Uint8Array }>;
 
     const byDisplayLabel = new Map<string, string | null>();
     const distinctModels = new Set<string>();
     const unresolvedLabels: string[] = [];
 
-    for (const row of genRows) {
+    for (const row of genRows()) {
       if (!row.data) continue;
       const chatModel = getProtoMessage(Buffer.from(row.data), 1);
       if (!chatModel) continue;
@@ -154,7 +170,7 @@ export function parseAntigravityDb(
     const out: UnifiedMessage[] = [];
     const seenRespIds = new Set<string>();
 
-    for (const row of genRows) {
+    for (const row of genRows()) {
       if (!row.data) continue;
       const blob = Buffer.from(row.data);
       const chatModel = getProtoMessage(blob, 1);
@@ -206,7 +222,7 @@ export function parseAntigravityDb(
       }
 
       const modelId = normalizeModelId(rawModel);
-      const providerId = inferProviderFromModel(modelId, 'google');
+      const providerId = inferProviderFromModel(modelId);
       const { date, hour } = toLocalDateAndHour(timestampMs);
 
       out.push({
@@ -215,6 +231,7 @@ export function parseAntigravityDb(
         rawModelId: rawModel,
         providerId,
         sessionId,
+        sessionTitle: title.value,
         timestampMs,
         date,
         hour,

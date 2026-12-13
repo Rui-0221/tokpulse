@@ -1,3 +1,4 @@
+import { SessionIdentity } from './SessionIdentity.js';
 import { useState } from 'react';
 import type { SessionSummary } from '../../shared/types.js';
 import type { PaletteChoice } from '../hooks/useTheme.js';
@@ -33,7 +34,7 @@ export function SessionsCard({ sessions, palette }: SessionsCardProps) {
             重点会话追踪
           </h2>
           <p className="panel-subtitle">
-            按 (Agent, Session ID) 联合键去碰撞统计，展示最近或最高消耗的 15 个会话
+            最近活跃或成本最高的 15 个会话 · 点击标题展开完整编号
           </p>
         </div>
 
@@ -66,7 +67,7 @@ export function SessionsCard({ sessions, palette }: SessionsCardProps) {
                 <span className="th-plain">Agent</span>
               </th>
               <th scope="col">
-                <span className="th-plain">会话 / 模型</span>
+                <span className="th-plain">会话 / 项目</span>
               </th>
               <th scope="col">
                 <span className="th-plain">总 Token</span>
@@ -105,12 +106,9 @@ export function SessionsCard({ sessions, palette }: SessionsCardProps) {
                       {s.clientLabel}
                     </span>
                   </th>
-                  <td className="align-left" data-label="会话 / 模型">
-                    <div className="model-cell">
-                      <span className="model-name">
-                        {s.workspaceLabel ? `${s.workspaceLabel} · ` : ''}
-                        {s.sessionId.length > 22 ? `${s.sessionId.slice(0, 22)}…` : s.sessionId}
-                      </span>
+                  <td className="align-left" data-label="会话 / 项目">
+                    <div className="model-cell session-cell">
+                      <SessionIdentity session={s} />
                       <span className="model-sub">
                         {s.models.slice(0, 3).join(', ')}
                         {s.models.length > 3 ? ` +${s.models.length - 3}` : ''} · {s.messageCount} 次调用
@@ -124,7 +122,7 @@ export function SessionsCard({ sessions, palette }: SessionsCardProps) {
                     {formatCompactTokens(s.tokens.cacheRead)}
                   </td>
                   <td data-label="缓存命中">
-                    <span className="hit-pill hit-high">{formatHitRate(s.cacheMetrics.hitRate)}</span>
+                    <span className={s.cacheMetrics.hitRate === null ? 'hit-pill hit-low' : 'hit-pill hit-high'}>{formatHitRate(s.cacheMetrics.hitRate)}</span>
                   </td>
                   <td className="mono" data-label="估算成本" style={{ fontWeight: 700 }}>
                     {formatUsd(s.costUsd)}

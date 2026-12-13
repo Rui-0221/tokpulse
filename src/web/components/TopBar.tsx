@@ -21,6 +21,7 @@ interface TopBarProps {
 }
 
 const RANGES: Array<{ value: number | 'all'; label: string }> = [
+  { value: 1, label: '1D' },
   { value: 7, label: '7D' },
   { value: 30, label: '30D' },
   { value: 90, label: '90D' },
@@ -106,6 +107,7 @@ export function TopBar({
               type="button"
               className="segmented-btn"
               aria-pressed={days === r.value}
+                title={r.value === 1 ? '本地今日 00:00 至今，环比昨日同期' : undefined}
               onClick={() => onChangeDays(r.value)}
             >
               {r.label}

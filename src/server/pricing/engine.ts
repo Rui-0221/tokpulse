@@ -16,24 +16,23 @@ export interface ModelRateRow {
   cw?: number;
   /** USD per token (1-hour ephemeral cache creation) */
   cw1h?: number;
-  // Whole-request long-context tiers
-  in100k?: number;
-  out100k?: number;
-  cr100k?: number;
-  cw100k?: number;
-  cw1h100k?: number;
-  in128k?: number;
-  out128k?: number;
-  in200k?: number;
-  out200k?: number;
-  cr200k?: number;
-  cw200k?: number;
-  cw1h200k?: number;
-  in256k?: number;
-  out256k?: number;
-  in272k?: number;
-  out272k?: number;
-  cr272k?: number;
+  [key: `${'in'|'out'|'cr'|'cw'|'cw1h'}${number}k`]: number | undefined;
+}
+
+const thresholds = [272, 256, 200, 128, 100] as const;
+const tierFields = {
+  in: 'input_cost_per_token', out: 'output_cost_per_token', cr: 'cache_read_input_token_cost',
+  cw: 'cache_creation_input_token_cost', cw1h: 'cache_creation_input_token_cost_above_1hr',
+} as const;
+
+function readTiers(row: ModelRateRow, raw: Record<string,unknown>) {
+  for (const size of thresholds) {
+    for (const field of Object.keys(tierFields) as Array<keyof typeof tierFields>) {
+      const key = `${field}${size}k` as const;
+      const value = raw[key] ?? raw[`${tierFields[field]}_above_${size}k_tokens`];
+      if (isNonNegNum(value)) row[key] = value;
+    }
+  }
 }
 
 interface BuiltinPricingFile {
@@ -65,6 +64,8 @@ const PROVIDER_PREFIXES = [
   'zhipu/',
   'zai/',
   'qwen/',
+  'dashscope/',
+  'mistral/',
   'xai/',
   'minimax/',
   'hunyuan/',
@@ -125,7 +126,8 @@ export class PricingEngine {
       if (parsed && parsed.models && typeof parsed.models === 'object') {
         for (const [k, v] of Object.entries(parsed.models)) {
           if (isValidRow(v)) {
-            this.litellmCache.set(k.toLowerCase(), v);
+            const row = normalizeCustomRow(v);
+            if (row) this.litellmCache.set(k.toLowerCase(), row);
           }
         }
       }
@@ -160,7 +162,7 @@ export class PricingEngine {
     providerId?: string,
   ): { row: ModelRateRow; source: CostSource; key: string } | null {
     const canonical = normalizeModelId(modelId);
-    const memoKey = `${providerId ?? ''}\0${canonical}`;
+    const memoKey = JSON.stringify([providerId, modelId.toLowerCase()]);
     if (this.lookupMemo.has(memoKey)) {
       return this.lookupMemo.get(memoKey) ?? null;
     }
@@ -241,41 +243,16 @@ export class PricingEngine {
     let cw1hRate = row.cw1h ?? (row.cw != null ? row.cw * 1.6 : inRate * 2.0);
 
     // Check highest matching threshold first (272k -> 256k -> 200k -> 128k -> 100k)
-    if (totalContextInput > 272_000 && row.in272k != null) {
-      const mult = row.in > 0 ? row.in272k / row.in : 1;
-      inRate = row.in272k;
-      outRate = row.out272k ?? outRate * mult;
-      crRate = row.cr272k ?? crRate * mult;
-      cw5mRate = cw5mRate * mult;
-      cw1hRate = cw1hRate * mult;
-    } else if (totalContextInput > 256_000 && row.in256k != null) {
-      const mult = row.in > 0 ? row.in256k / row.in : 1;
-      inRate = row.in256k;
-      outRate = row.out256k ?? outRate * mult;
-      crRate = crRate * mult;
-      cw5mRate = cw5mRate * mult;
-      cw1hRate = cw1hRate * mult;
-    } else if (totalContextInput > 200_000 && row.in200k != null) {
-      const mult = row.in > 0 ? row.in200k / row.in : 1;
-      inRate = row.in200k;
-      outRate = row.out200k ?? outRate * mult;
-      crRate = row.cr200k ?? crRate * mult;
-      cw5mRate = row.cw200k ?? cw5mRate * mult;
-      cw1hRate = row.cw1h200k ?? cw1hRate * mult;
-    } else if (totalContextInput > 128_000 && row.in128k != null) {
-      const mult = row.in > 0 ? row.in128k / row.in : 1;
-      inRate = row.in128k;
-      outRate = row.out128k ?? outRate * mult;
-      crRate = crRate * mult;
-      cw5mRate = cw5mRate * mult;
-      cw1hRate = cw1hRate * mult;
-    } else if (totalContextInput > 100_000 && row.in100k != null) {
-      const mult = row.in > 0 ? row.in100k / row.in : 1;
-      inRate = row.in100k;
-      outRate = row.out100k ?? outRate * mult;
-      crRate = row.cr100k ?? crRate * mult;
-      cw5mRate = row.cw100k ?? cw5mRate * mult;
-      cw1hRate = row.cw1h100k ?? cw1hRate * mult;
+    for (const size of thresholds) {
+      const high = row[`in${size}k`];
+      if (totalContextInput <= size * 1000 || high === undefined) continue;
+      const mult = row.in > 0 ? high / row.in : 1;
+      inRate = high;
+      outRate = row[`out${size}k`] ?? outRate * mult;
+      crRate = row[`cr${size}k`] ?? crRate * mult;
+      cw5mRate = row[`cw${size}k`] ?? cw5mRate * mult;
+      cw1hRate = row[`cw1h${size}k`] ?? cw1hRate * mult;
+      break;
     }
 
     const inputCost = input * inRate;
@@ -327,6 +304,8 @@ export class PricingEngine {
       const res = await fetch(PUBLIC_LITELLM_URL, {
         method: 'GET',
         headers: { Accept: 'application/json' },
+        credentials: 'omit',
+        redirect: 'error',
         signal: controller.signal,
       });
       if (!res.ok) {
@@ -350,37 +329,7 @@ export class PricingEngine {
         if (isNonNegNum(v.cache_creation_input_token_cost)) row.cw = v.cache_creation_input_token_cost;
         if (isNonNegNum(v.cache_creation_input_token_cost_above_1hr))
           row.cw1h = v.cache_creation_input_token_cost_above_1hr;
-        if (isNonNegNum(v.input_cost_per_token_above_100k_tokens))
-          row.in100k = v.input_cost_per_token_above_100k_tokens;
-        if (isNonNegNum(v.output_cost_per_token_above_100k_tokens))
-          row.out100k = v.output_cost_per_token_above_100k_tokens;
-        if (isNonNegNum(v.cache_read_input_token_cost_above_100k_tokens))
-          row.cr100k = v.cache_read_input_token_cost_above_100k_tokens;
-        if (isNonNegNum(v.input_cost_per_token_above_128k_tokens))
-          row.in128k = v.input_cost_per_token_above_128k_tokens;
-        if (isNonNegNum(v.output_cost_per_token_above_128k_tokens))
-          row.out128k = v.output_cost_per_token_above_128k_tokens;
-        if (isNonNegNum(v.input_cost_per_token_above_200k_tokens))
-          row.in200k = v.input_cost_per_token_above_200k_tokens;
-        if (isNonNegNum(v.output_cost_per_token_above_200k_tokens))
-          row.out200k = v.output_cost_per_token_above_200k_tokens;
-        if (isNonNegNum(v.cache_read_input_token_cost_above_200k_tokens))
-          row.cr200k = v.cache_read_input_token_cost_above_200k_tokens;
-        if (isNonNegNum(v.cache_creation_input_token_cost_above_200k_tokens))
-          row.cw200k = v.cache_creation_input_token_cost_above_200k_tokens;
-        if (isNonNegNum(v.cache_creation_input_token_cost_above_1hr_above_200k_tokens))
-          row.cw1h200k = v.cache_creation_input_token_cost_above_1hr_above_200k_tokens;
-        if (isNonNegNum(v.input_cost_per_token_above_256k_tokens))
-          row.in256k = v.input_cost_per_token_above_256k_tokens;
-        if (isNonNegNum(v.output_cost_per_token_above_256k_tokens))
-          row.out256k = v.output_cost_per_token_above_256k_tokens;
-        if (isNonNegNum(v.input_cost_per_token_above_272k_tokens))
-          row.in272k = v.input_cost_per_token_above_272k_tokens;
-        if (isNonNegNum(v.output_cost_per_token_above_272k_tokens))
-          row.out272k = v.output_cost_per_token_above_272k_tokens;
-        if (isNonNegNum(v.cache_read_input_token_cost_above_272k_tokens))
-          row.cr272k = v.cache_read_input_token_cost_above_272k_tokens;
-
+        readTiers(row, v);
         models[lk] = row;
       }
 
@@ -415,8 +364,12 @@ function buildCandidateKeys(canonical: string, rawLower: string, providerId?: st
     add(`${providerId}/${canonical}`);
     if (providerId === 'google') add(`gemini/${canonical}`);
   }
-  add(canonical);
   add(rawLower);
+  add(canonical);
+  if (/^gemini-3\.5-flash-(?:extra-low|low|medium|high)$/.test(canonical)) {
+    add('gemini-3.5-flash');
+    add('gemini/gemini-3.5-flash');
+  }
 
   // Strip provider prefix from raw/canonical if present
   for (const base of [canonical, rawLower]) {
@@ -482,5 +435,6 @@ function normalizeCustomRow(v: unknown): ModelRateRow | null {
   if (cr !== undefined) row.cr = cr;
   if (cw !== undefined) row.cw = cw;
   if (cw1h !== undefined) row.cw1h = cw1h;
+  readTiers(row, o);
   return row;
 }

@@ -30,7 +30,7 @@ export function CacheEconomicsCard({ summary, agents, palette }: CacheEconomicsC
       <div className="panel-header">
         <div className="panel-title-group">
           <h2 className="panel-title">缓存效率与占比</h2>
-          <p className="panel-subtitle">Prompt Cache 命中率、净节省金额与各 Agent 分布</p>
+          <p className="panel-subtitle">{summary.totalCostUsd > 0 ? '各 Agent 成本占比' : '各 Agent Token 占比'} · {cacheMetrics.incomplete ? '命中率仅含缓存记录完整的调用' : '全部调用的缓存效率'}</p>
         </div>
       </div>
 
@@ -103,7 +103,7 @@ export function CacheEconomicsCard({ summary, agents, palette }: CacheEconomicsC
 
       {/* Per-Agent Share Breakdown */}
       <div className="agent-share-list" aria-label="各 Agent 成本与吞吐占比">
-        {agents.slice(0, 6).map((agent) => {
+        {agents.map((agent) => {
           const share = summary.totalCostUsd > 0 ? agent.shareOfCost : agent.shareOfTokens;
           const color = getAgentColor(agent.id, palette);
           return (
@@ -126,7 +126,7 @@ export function CacheEconomicsCard({ summary, agents, palette }: CacheEconomicsC
                 <div
                   className="agent-share-fill"
                   style={{
-                    width: `${Math.max(2, share * 100)}%`,
+                    width: `${share * 100}%`,
                     background: `linear-gradient(90deg, ${color}, ${gradEnd})`,
                   }}
                 />

@@ -5,6 +5,8 @@ import type {
   DashboardPayload,
   GroupByStrategy,
 } from '../shared/types.js';
+import { createDashboardLoader } from './utils/requests.js';
+import { formatUsd } from './utils/format.js';
 import { AgentFilterRail } from './components/AgentFilterRail.js';
 import { BreakdownTable } from './components/BreakdownTable.js';
 import { CacheEconomicsCard } from './components/CacheEconomicsCard.js';
@@ -31,50 +33,40 @@ export function App() {
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [selectedRow, setSelectedRow] = useState<BreakdownRow | null>(null);
 
+  const [loader] = useState(() => createDashboardLoader());
   const fetchDashboard = useCallback(
-    async (opts?: { forceRescan?: boolean; signal?: AbortSignal }) => {
+    async (opts?: { forceRescan?: boolean }) => {
       const params = new URLSearchParams({
         days: String(days),
         groupBy,
       });
       if (clients.length > 0) params.set('clients', clients.join(','));
 
-      const endpoint = opts?.forceRescan ? '/api/refresh' : '/api/dashboard';
-      const method = opts?.forceRescan ? 'POST' : 'GET';
-
-      if (opts?.forceRescan) setRefreshing(true);
-      else setLoading((prev) => prev || !data);
+      setRefreshing(!!opts?.forceRescan);
+      setLoading(true);
       setError(null);
 
       try {
-        const res = await fetch(`${endpoint}?${params.toString()}`, {
-          method,
-          signal: opts?.signal,
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const json = (await res.json()) as DashboardPayload;
-        if (!opts?.signal?.aborted) {
+        const json = await loader.start(params.toString(), !!opts?.forceRescan);
+        if (json) {
           setData(json);
           setLoading(false);
           setRefreshing(false);
         }
       } catch (err) {
-        if (opts?.signal?.aborted) return;
         setError(err instanceof Error ? err.message : '加载本地用量数据失败');
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [days, clients, groupBy],
+    [days, clients, groupBy, loader],
   );
 
   useEffect(() => {
-    const controller = new AbortController();
-    void fetchDashboard({ signal: controller.signal });
-    return () => controller.abort();
-  }, [fetchDashboard]);
+    setSelectedRow(null);
+    void fetchDashboard();
+    return loader.cancel;
+  }, [fetchDashboard, loader]);
 
   // Follows modern-web-guidance `dynamic-sibling-animations`:
   // Populate `--sibling-index` fallback ONLY when CSS `sibling-index()` is unsupported
@@ -91,6 +83,8 @@ export function App() {
     });
   }, [data]);
 
+  const delta = data?.summary.previousPeriodDelta;
+  const signed = (n: number) => (n > 0 ? '+' : '') + n.toLocaleString('zh-CN');
   const handleToggleClient = (id: AgentId) => {
     setClients((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
@@ -130,7 +124,7 @@ export function App() {
           正在以零风控模式只读扫描本地 Agent 日志…
         </main>
       ) : data ? (
-        <main style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+        <main aria-busy={loading} style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
           <AgentFilterRail
             availableClients={data.availableClients}
             selectedClients={clients}
@@ -139,6 +133,21 @@ export function App() {
             onClearClients={() => setClients([])}
           />
 
+          {data.filters.granularity === 'hour' && (
+            <details className="window-note">
+              <summary>本地今日 00:00 至 {new Date(data.generatedAt).toLocaleTimeString('zh-CN')} · 按小时汇总 · 查看昨日同期对比</summary>
+              {delta ? (
+                <div className="comparison">
+                  <span>净缓存节省 {delta.savingsUsdDiff > 0 ? '+' : ''}{formatUsd(delta.savingsUsdDiff)}</span>
+                  <span>复用倍率 {delta.reuseDiff === null ? '—' : signed(delta.reuseDiff) + '×'}</span>
+                  <span>调用 {signed(delta.callsDiff)}</span>
+                  <span>会话 {signed(delta.sessionsDiff)}</span>
+                  <span>Agent {signed(delta.agentsDiff)}</span>
+                  <span>模型 {signed(delta.modelsDiff)}</span>
+                </div>
+              ) : <p>昨日同期没有可对比的调用记录。</p>}
+            </details>
+          )}
           <KpiStrip summary={data.summary} />
 
           <div className="analytics-grid">
@@ -148,10 +157,11 @@ export function App() {
 
           <BreakdownTable
             rows={data.rows}
+            days={data.filters.days}
             groupBy={groupBy}
             palette={palette}
             onChangeGroupBy={setGroupBy}
-            onSelectRow={setSelectedRow}
+            onSelectRow={row => { if (!loading) setSelectedRow(row); }}
           />
 
           <div className="bottom-grid">
@@ -179,6 +189,7 @@ export function App() {
 
           <ModelDetailDialog
             row={selectedRow}
+            asOf={data.generatedAt}
             days={days}
             clients={clients}
             groupBy={groupBy}

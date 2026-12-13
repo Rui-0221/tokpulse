@@ -1,44 +1,49 @@
-$ErrorActionPreference = 'SilentlyContinue'
+param(
+  [ValidateRange(1,65535)][int]$Port = 4790,
+  [switch]$ProbeOnly
+)
+$ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$port = 4790
-$baseUrl = "http://127.0.0.1:$port"
-$healthUrl = "$baseUrl/api/health"
+$baseUrl = "http://127.0.0.1:$Port"
 $cliPath = Join-Path $projectRoot 'dist\server\cli.js'
 
 function Test-TokPulseReady {
   try {
-    $resp = Invoke-WebRequest -Uri $healthUrl -UseBasicParsing -TimeoutSec 1
-    return ($resp.StatusCode -eq 200)
+    $status = Invoke-RestMethod -Uri "$baseUrl/api/health" -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 2
+    return ($status.ok -eq $true -and $status.localOnly -eq $true -and $status.app -eq 'TokPulse')
   } catch {
     return $false
   }
 }
 
-if (-not (Test-TokPulseReady)) {
-  if (-not (Test-Path -LiteralPath $cliPath)) {
-    Add-Type -AssemblyName PresentationFramework
-    [System.Windows.MessageBox]::Show("TokPulse has not been built yet. Please run 'pnpm run build' in:`n$projectRoot", 'TokPulse', 'OK', 'Warning') | Out-Null
-    exit 1
-  }
-
-  $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
-  $nodeExe = if ($nodeCmd) { $nodeCmd.Source } else { 'node.exe' }
-
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $nodeExe
-  $psi.Arguments = "--no-warnings=ExperimentalWarning `"$cliPath`" web --port $port --host 127.0.0.1"
-  $psi.WorkingDirectory = $projectRoot
-  $psi.UseShellExecute = $false
-  $psi.CreateNoWindow = $true
-  $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
-
-  [System.Diagnostics.Process]::Start($psi) | Out-Null
-
-  # Wait up to 20 seconds for cold/warm local scan & HTTP bind
-  for ($i = 0; $i -lt 80; $i++) {
-    Start-Sleep -Milliseconds 250
-    if (Test-TokPulseReady) { break }
-  }
+if ($ProbeOnly) {
+  if (Test-TokPulseReady) { exit 0 }
+  exit 1
 }
 
-Start-Process $baseUrl
+try {
+  if (-not (Test-TokPulseReady)) {
+    foreach ($asset in @($cliPath, (Join-Path $projectRoot 'dist\web\index.html'))) {
+      if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+        throw "Missing build. Run 'pnpm run build' in $projectRoot"
+      }
+    }
+    $node = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $node) { throw 'Node.js was not found. Install Node.js 24 or check PATH.' }
+    $process = Start-Process -FilePath $node.Source -WindowStyle Hidden -WorkingDirectory $projectRoot -PassThru `
+      -ArgumentList @('--no-warnings=ExperimentalWarning', ('"' + $cliPath + '"'), 'web', '--port', $Port, '--host', '127.0.0.1')
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-TokPulseReady)) {
+      if ($process.HasExited) {
+        throw "TokPulse exited before startup. Check Node.js and whether port $Port is already in use."
+      }
+      if ($timer.Elapsed.TotalSeconds -gt 90) { throw "Timed out waiting for TokPulse on port $Port." }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+  Start-Process -FilePath $baseUrl
+} catch {
+  Add-Type -AssemblyName PresentationFramework
+  [System.Windows.MessageBox]::Show($_.Exception.Message, 'TokPulse', 'OK', 'Warning') | Out-Null
+  exit 1
+}

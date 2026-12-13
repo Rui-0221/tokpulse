@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import { parseObject } from '../utils/log.js';
+import { cleanTitle } from '../utils/title.js';
 import type { UnifiedMessage } from '../../shared/types.js';
 import { inferProviderFromModel, isPlaceholderOrSyntheticModel, normalizeModelId } from '../pricing/aliases.js';
 import {
@@ -63,7 +65,7 @@ function parseOpenCodePayload(
 
   const pathObj = rawObj.path as Record<string, unknown> | undefined;
   const wsRaw =
-    (pathObj && typeof pathObj.root === 'string' && pathObj.root) ||
+    (pathObj && typeof pathObj.root === 'string' && !/^(?:[A-Za-z]:)?[\\/]?$/.test(pathObj.root) && pathObj.root) ||
     (pathObj && typeof pathObj.cwd === 'string' && pathObj.cwd) ||
     sessionDirectory ||
     undefined;
@@ -106,7 +108,7 @@ function parseOpenCodePayload(
     agentRole,
     workspaceKey: ws.key,
     workspaceLabel: ws.label,
-    dedupKey: `opencode:${msgId}`,
+    dedupKey: JSON.stringify(['opencode',sessionId,msgId]),
   };
 }
 
@@ -114,82 +116,35 @@ function parseOpenCodePayload(
 export function parseOpenCodeSqlite(dbPath: string): UnifiedMessage[] {
   const res = withReadOnlySqlite(dbPath, (db) => {
     const out: UnifiedMessage[] = [];
-    const sessionDirs = new Map<string, string>();
-
-    if (sqliteTableExists(db, 'session')) {
-      try {
-        const sRows = db
-          .prepare('SELECT id, directory FROM session')
-          .all() as Array<{ id?: string; directory?: string }>;
-        for (const r of sRows) {
-          if (r.id && r.directory) sessionDirs.set(r.id, r.directory);
-        }
-      } catch {
-        // optional join metadata
+    const columns = (table: string) => new Set(db.prepare('PRAGMA table_info(' + table + ')')
+      .all().map(c => c.name));
+    const sessions = new Map<string, {directory?:string; title?:string}>();
+    const sc = columns('session');
+    if (sc.has('id')) {
+      const fields = ['id','directory','title'].filter(f => sc.has(f));
+      for (const r of db.prepare('SELECT ' + fields.join(',') + ' FROM session').iterate()) {
+        sessions.set(String(r.id), { directory: typeof r.directory === 'string' ? r.directory : undefined,
+          title: cleanTitle(r.title) });
       }
     }
-
-    if (sqliteTableExists(db, 'message')) {
-      const rows = db
-        .prepare('SELECT id, session_id, time_created, data FROM message')
-        .all() as Array<{
-          id?: string;
-          session_id?: string;
-          time_created?: number;
-          data?: string;
-        }>;
+    const fallback = Math.floor(fs.statSync(dbPath).mtimeMs);
+    for (const table of ['message','session_message']) {
+      if (!sqliteTableExists(db, table)) continue;
+      const cols = columns(table);
+      if (!cols.has('data')) continue;
+      const fields = ['id','session_id','time_created','data'].filter(f => cols.has(f));
+      const where = cols.has('type') ? " WHERE type = 'assistant'" : '';
+      const rows = db.prepare('SELECT ' + fields.join(',') + ' FROM ' + table + where).iterate();
       for (const r of rows) {
-        if (!r.data) continue;
-        let parsed: Record<string, unknown>;
-        try {
-          parsed = JSON.parse(r.data) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        const msg = parseOpenCodePayload(
-          parsed,
-          r.id || `row:${out.length}`,
-          r.session_id || 'unknown',
-          parseTimestampMs(r.time_created) ?? Date.now(),
-          r.session_id ? sessionDirs.get(r.session_id) : undefined,
-        );
-        if (msg) out.push(msg);
+        const parsed = typeof r.data === 'string' ? parseObject(r.data) : undefined;
+        if (!parsed) continue;
+        const id = String(r.session_id ?? parsed.sessionID ?? 'unknown');
+        const session = sessions.get(id);
+        const msg = parseOpenCodePayload(parsed, String(r.id ?? table + out.length), id,
+          parseTimestampMs(r.time_created) ?? fallback, session?.directory);
+        if (msg) out.push({...msg, sessionTitle: session?.title ?? cleanTitle(parsed.sessionTitle)});
       }
     }
-
-    // Newer v2 `session_message` table if populated
-    if (sqliteTableExists(db, 'session_message')) {
-      try {
-        const rows = db
-          .prepare("SELECT id, session_id, time_created, data FROM session_message WHERE type = 'assistant'")
-          .all() as Array<{
-            id?: string;
-            session_id?: string;
-            time_created?: number;
-            data?: string;
-          }>;
-        for (const r of rows) {
-          if (!r.data) continue;
-          let parsed: Record<string, unknown>;
-          try {
-            parsed = JSON.parse(r.data) as Record<string, unknown>;
-          } catch {
-            continue;
-          }
-          const msg = parseOpenCodePayload(
-            parsed,
-            r.id || `sm:${out.length}`,
-            r.session_id || 'unknown',
-            parseTimestampMs(r.time_created) ?? Date.now(),
-            r.session_id ? sessionDirs.get(r.session_id) : undefined,
-          );
-          if (msg) out.push(msg);
-        }
-      } catch {
-        // table schema variation
-      }
-    }
-
     return out;
   });
 
@@ -215,7 +170,7 @@ export function parseOpenCodeLegacyJson(filePath: string): UnifiedMessage[] {
       'unknown',
       Math.floor(stat.mtimeMs),
     );
-    return msg ? [msg] : [];
+    return msg ? [{...msg, sessionTitle:cleanTitle(parsed.sessionTitle)}] : [];
   } catch {
     return [];
   }

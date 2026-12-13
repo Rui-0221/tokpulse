@@ -9,11 +9,12 @@ import {
   toLocalDateAndHour,
 } from '../utils/paths.js';
 
-const MAX_FILE_BYTES = 128 * 1024 * 1024;
-const MAX_LINE_CHARS = 16 * 1024 * 1024;
+import { logLines, parseObject } from '../utils/log.js';
+import { SessionTitle } from '../utils/title.js';
 
 interface PendingEntry {
   key: string;
+  hasCache: boolean;
   msgId?: string;
   reqId?: string;
   rawModel: string;
@@ -72,41 +73,35 @@ export function parseClaudeFile(filePath: string): UnifiedMessage[] {
   } catch {
     return [];
   }
-  if (!stat.isFile() || stat.size === 0 || stat.size > MAX_FILE_BYTES) return [];
-
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, 'utf8');
-  } catch {
-    return [];
-  }
-
+  if (!stat.isFile() || stat.size === 0) return [];
+  const title = new SessionTitle();
   const fallbackTs = stat.mtimeMs > 0 ? Math.floor(stat.mtimeMs) : Date.now();
   const stemSessionId = path.basename(filePath, '.jsonl') || 'unknown';
   const sidechainRole = readSidechainRole(filePath);
   const inferredProjectDir = extractClaudeProjectLabel(filePath);
 
   const pendingByKey = new Map<string, PendingEntry>();
+  const requestKeys = new Map<string,string>();
   const msgIdToKey = new Map<string, string>();
   const order: string[] = [];
 
-  const lines = content.split(/\r?\n/);
   let lineIdx = 0;
-
-  for (const rawLine of lines) {
-    lineIdx += 1;
-    if (!rawLine || rawLine.length > MAX_LINE_CHARS) continue;
-    if (!rawLine.includes('"usage"')) continue;
-
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(rawLine) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
+  let customTitle = false;
+  let aiTitle = false;
+  for (const rawLine of logLines(filePath)) {
+    lineIdx++;
+    const entry = parseObject(rawLine);
+    if (!entry) continue;
+    if (entry.type === 'custom-title') {
+      title.set(entry.customTitle);
+      customTitle = true;
+    } else if (!customTitle && entry.type === 'ai-title') {
+      title.set(entry.aiTitle);
+      aiTitle = true;
+    } else if (!customTitle && !aiTitle && entry.type === 'summary') title.set(entry.summary);
     const msg = entry.message as Record<string, unknown> | undefined;
     if (!msg || typeof msg !== 'object') continue;
+    if (entry.type === 'user' && !entry.isMeta) title.user(msg.content);
     const usage = msg.usage as Record<string, unknown> | undefined;
     if (!usage || typeof usage !== 'object') continue;
 
@@ -115,6 +110,7 @@ export function parseClaudeFile(filePath: string): UnifiedMessage[] {
 
     const input = safeNonNegInt(usage.input_tokens);
     const rawOutput = safeNonNegInt(usage.output_tokens);
+    const hasCache = usage.cache_read_input_token_count != null || usage.cache_read_input_tokens != null;
     const cacheRead = safeNonNegInt(usage.cache_read_input_token_count ?? usage.cache_read_input_tokens);
 
     // Fix 2.1: Read both ephemeral_5m and ephemeral_1h inside nested cache_creation
@@ -128,7 +124,7 @@ export function parseClaudeFile(filePath: string): UnifiedMessage[] {
     // Anthropic output_tokens already includes thinking tokens when output_tokens_details is present
     const outDetails = usage.output_tokens_details as Record<string, unknown> | undefined;
     const thinking = outDetails ? safeNonNegInt(outDetails.thinking_tokens) : 0;
-    const output = thinking > 0 && rawOutput >= thinking ? rawOutput - thinking : rawOutput;
+    const output = rawOutput; // Merge cumulative counters before separating reasoning.
 
     if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0 && thinking === 0) {
       continue;
@@ -144,25 +140,14 @@ export function parseClaudeFile(filePath: string): UnifiedMessage[] {
         : undefined;
     const uuid = typeof entry.uuid === 'string' && entry.uuid.trim() ? entry.uuid.trim() : undefined;
 
-    // Fix 3.2: Resolve canonical key across streaming chunks upgrading from msgId-only to msgId+reqId
-    let canonicalKey: string;
-    if (msgId && msgIdToKey.has(msgId)) {
-      canonicalKey = msgIdToKey.get(msgId)!;
-    } else if (msgId && reqId) {
-      canonicalKey = `${msgId}:${reqId}`;
-    } else if (msgId) {
-      canonicalKey = `msg:${msgId}`;
-    } else if (reqId) {
-      canonicalKey = `req:${reqId}`;
-    } else if (uuid) {
-      canonicalKey = `uuid:${uuid}`;
-    } else {
-      canonicalKey = `line:${sessionId}:${lineIdx}`;
-    }
-
-    if (msgId) {
-      msgIdToKey.set(msgId, canonicalKey);
-    }
+    // Early streaming chunks may carry only one of the two identifiers.
+    const requestKey = reqId ? requestKeys.get(reqId) : undefined;
+    const linked = requestKey && pendingByKey.get(requestKey);
+    const canonicalKey = (msgId && msgIdToKey.get(msgId)) ||
+      (requestKey && (!msgId || !linked || !linked.msgId || linked.msgId === msgId) && requestKey) ||
+      JSON.stringify(msgId ? ['msg',msgId] : reqId ? ['req',reqId] : uuid ? ['uuid',uuid] : ['line',sessionId,lineIdx]);
+    if (msgId) msgIdToKey.set(msgId, canonicalKey);
+    if (reqId) requestKeys.set(reqId, canonicalKey);
 
     const explicitProvider =
       (typeof msg.providerId === 'string' && msg.providerId) ||
@@ -188,6 +173,8 @@ export function parseClaudeFile(filePath: string): UnifiedMessage[] {
     const existing = pendingByKey.get(canonicalKey);
     if (existing) {
       // Streaming updates monotonically increase token usage; take the final/max snapshot
+      existing.msgId ??= msgId;
+      existing.hasCache ||= hasCache;
       existing.input = Math.max(existing.input, input);
       existing.output = Math.max(existing.output, output);
       existing.cacheRead = Math.max(existing.cacheRead, cacheRead);
@@ -204,6 +191,7 @@ export function parseClaudeFile(filePath: string): UnifiedMessage[] {
       order.push(canonicalKey);
       pendingByKey.set(canonicalKey, {
         key: canonicalKey,
+        hasCache,
         msgId,
         reqId,
         rawModel,
@@ -228,13 +216,8 @@ export function parseClaudeFile(filePath: string): UnifiedMessage[] {
   for (const key of order) {
     const p = pendingByKey.get(key)!;
     const { date, hour } = toLocalDateAndHour(p.timestampMs);
-    const dedupKey = p.msgId
-      ? p.reqId
-        ? `claude:${p.msgId}:${p.reqId}`
-        : `claude:msg:${p.msgId}`
-      : p.reqId
-        ? `claude:req:${p.reqId}`
-        : `claude:${p.sessionId}:${p.key}`;
+    const dedupKey = JSON.stringify(['claude', p.msgId ? ['message',p.msgId] :
+      p.reqId ? ['request',p.reqId] : [p.sessionId,p.key]]);
 
     out.push({
       client: 'claude',
@@ -242,18 +225,19 @@ export function parseClaudeFile(filePath: string): UnifiedMessage[] {
       rawModelId: p.rawModel,
       providerId: p.providerId,
       sessionId: p.sessionId,
+      sessionTitle: title.value,
       timestampMs: p.timestampMs,
       date,
       hour,
       tokens: {
         input: p.input,
-        output: p.output,
+        output: Math.max(0, p.output - p.reasoning),
         cacheRead: p.cacheRead,
         cacheWrite: p.cacheWrite,
         cacheWrite1h: p.cacheWrite1h,
         reasoning: p.reasoning,
       },
-      cacheDataComplete: true,
+      cacheDataComplete: p.hasCache,
       costUsd: 0,
       costSource: 'unpriced',
       agentRole: p.agentRole,

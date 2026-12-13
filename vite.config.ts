@@ -7,7 +7,7 @@ export default defineConfig({
   plugins: [react()],
   build: {
     outDir: path.resolve(__dirname, 'dist/web'),
-    emptyOutDir: true,
+    emptyOutDir: !process.env.TOKPULSE_KEEP_ARTIFACTS,
     target: 'es2022',
     cssTarget: 'chrome125',
   },

@@ -160,13 +160,13 @@ export function normalizeModelId(raw: string): string {
   if (!trimmed) return 'unknown';
 
   const lower = trimmed.toLowerCase();
-  if (EXACT_ALIASES[lower]) return EXACT_ALIASES[lower]!;
+  if (Object.hasOwn(EXACT_ALIASES, lower)) return EXACT_ALIASES[lower]!;
 
   // Strip known provider prefix to check alias table
   for (const prefix of KNOWN_CLIENT_PREFIXES) {
     if (lower.startsWith(prefix)) {
       const bare = lower.slice(prefix.length);
-      if (EXACT_ALIASES[bare]) return EXACT_ALIASES[bare]!;
+      if (Object.hasOwn(EXACT_ALIASES, bare)) return EXACT_ALIASES[bare]!;
       // Re-normalize Anthropic dotted variants like anthropic/claude-4-6-sonnet
       const claudeFlipped = bare.match(/^claude-(\d+)[.-](\d+)-(opus|sonnet|haiku)$/);
       if (claudeFlipped) {
@@ -174,7 +174,7 @@ export function normalizeModelId(raw: string): string {
       }
       // Strip reasoning-effort suffix on well-known families (claude/gemini/grok)
       const stripped = stripKnownEffortSuffix(bare);
-      if (EXACT_ALIASES[stripped]) return EXACT_ALIASES[stripped]!;
+      if (Object.hasOwn(EXACT_ALIASES, stripped)) return EXACT_ALIASES[stripped]!;
       return stripped;
     }
   }
@@ -187,7 +187,7 @@ export function normalizeModelId(raw: string): string {
 
   // Normalize dotted Claude minor version (claude-sonnet-4.6-high -> claude-sonnet-4-6)
   const stripped = stripKnownEffortSuffix(lower);
-  if (EXACT_ALIASES[stripped]) return EXACT_ALIASES[stripped]!;
+  if (Object.hasOwn(EXACT_ALIASES, stripped)) return EXACT_ALIASES[stripped]!;
 
   const claudeDotted = stripped.match(/^claude-(opus|sonnet|haiku|fable|mythos)-(\d+)\.(\d+)$/);
   if (claudeDotted) {

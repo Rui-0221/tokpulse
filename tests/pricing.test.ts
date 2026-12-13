@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { vi } from 'vitest';
 import { describe, expect, it } from 'vitest';
 import { inferProviderFromModel, normalizeModelId } from '../src/server/pricing/aliases.js';
 import { PricingEngine } from '../src/server/pricing/engine.js';
@@ -81,5 +85,42 @@ describe('PricingEngine & Aliases', () => {
       expect(est.costSource).toBe('builtin');
       expect(est.costUsd).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('offline catalog and overrides', () => {
+  it('resolves effort aliases against the packaged tariff and keeps distinct raw overrides', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),'tokpulse-rates-'));
+    vi.stubEnv('TOKPULSE_CONFIG_DIR', dir);
+    try {
+      fs.writeFileSync(path.join(dir,'pricing-overrides.json'),JSON.stringify({'claude-sonnet-4.6-high':{in:7,out:8}}));
+      const p = new PricingEngine();
+      expect(p.resolve('gemini-3.5-flash-extra-low','google')?.row.in).toBe(1.5e-6);
+      expect(p.resolve('dashscope/qwen-coder')?.row.in).toBe(3e-7);
+      expect(p.resolve('qwen-coder','qwen')?.row.in).toBe(3e-7);
+      expect(p.resolve('claude-sonnet-4-6')?.source).toBe('builtin');
+      expect(p.resolve('claude-sonnet-4.6-high')?.row.in).toBe(7);
+      expect(p.resolve('missing')?.row).toBeUndefined();
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it.each([100,128,200,256,272])('preserves every >%ik custom bucket and exact boundary', threshold => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),'tokpulse-rates-'));
+    vi.stubEnv('TOKPULSE_CONFIG_DIR',dir);
+    try {
+      const rates = {in:1,out:2,cr:0.1,cw:1.2,cw1h:2,['in'+threshold+'k']:3,['out'+threshold+'k']:4,
+        ['cr'+threshold+'k']:0.5,['cw'+threshold+'k']:5,['cw1h'+threshold+'k']:6};
+      fs.writeFileSync(path.join(dir,'pricing-overrides.json'),JSON.stringify({demo:rates}));
+      fs.writeFileSync(path.join(dir,'litellm-pricing-cache.json'),JSON.stringify({models:{demo:{in:10,out:90},cached:{in:1,out:2}}}));
+      const p = new PricingEngine();
+      const t = {input:threshold*1000-4,cacheRead:2,cacheWrite:2,cacheWrite1h:1,output:1,reasoning:1};
+      expect(p.estimateCall('demo',undefined,t).costUsd).toBeCloseTo(t.input+7.4);
+      t.input++;
+      const result = p.estimateCall('demo',undefined,t);
+      expect(result.costUsd).toBeCloseTo(3*t.input+20);
+      expect(result.netCacheSavingsUsd).toBeCloseTo(0);
+      expect(result.costSource).toBe('custom');
+      expect(p.estimateCall('demo',undefined,t,9).costUsd).toBe(9);
+      expect(p.resolve('cached')?.source).toBe('litellm-cache');
+    } finally { vi.unstubAllEnvs(); }
   });
 });

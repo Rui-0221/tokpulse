@@ -4,12 +4,14 @@ const ZSTD_MAGIC = 0xfd2fb528;
 const ZSTD_SKIPPABLE_MASK = 0xfffffff0;
 const ZSTD_SKIPPABLE_BASE = 0x184d2a50;
 
-/** Default safety caps to prevent decompression bombs (256 MB decompressed, 128 MB compressed). */
-export const DEFAULT_MAX_COMPRESSED_BYTES = 128 * 1024 * 1024;
+/** Default safety caps to prevent decompression bombs (256 MB decompressed, 192 MB compressed). */
+export const DEFAULT_MAX_COMPRESSED_BYTES = 192 * 1024 * 1024;
 export const DEFAULT_MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
 
 export function isZstdBuffer(buf: Buffer): boolean {
-  return buf.length >= 4 && buf.readUInt32LE(0) === ZSTD_MAGIC;
+  if (buf.length < 4) return false;
+  const magic = buf.readUInt32LE(0);
+  return magic === ZSTD_MAGIC || (magic & ZSTD_SKIPPABLE_MASK) === ZSTD_SKIPPABLE_BASE;
 }
 
 /**
@@ -126,7 +128,14 @@ export function decompressZstdAllFrames(
     }
 
     const frameSlice = buf.subarray(frameStart, p);
-    const decoded = zlib.zstdDecompressSync(frameSlice);
+    let decoded: Buffer;
+    try {
+      decoded = zlib.zstdDecompressSync(frameSlice, {maxOutputLength: Math.max(1, maxOutputBytes - totalOut)});
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') throw error;
+      truncated = true;
+      break;
+    }
     totalOut += decoded.length;
     if (totalOut > maxOutputBytes) {
       throw new Error(`Decompressed Zstd stream exceeded limit (${maxOutputBytes} bytes)`);
@@ -139,6 +148,6 @@ export function decompressZstdAllFrames(
   return {
     buffer: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks),
     frames,
-    truncated,
+    truncated: truncated || pos < buf.length,
   };
 }

@@ -10,6 +10,9 @@ import {
 } from '../utils/paths.js';
 import { sqliteTableExists, withReadOnlySqlite } from '../utils/sqlite.js';
 
+import { SessionTitle, cleanTitle } from '../utils/title.js';
+import { parseObject } from '../utils/log.js';
+
 const MAX_FILE_BYTES = 128 * 1024 * 1024;
 const MAX_LINE_CHARS = 16 * 1024 * 1024;
 
@@ -53,6 +56,9 @@ export function parseGeminiFile(filePath: string): UnifiedMessage[] {
     return [];
   }
 
+  if (!parsed || typeof parsed !== 'object') return [];
+  const title = new SessionTitle();
+  title.set(parsed.title ?? parsed.summary);
   const sessionId =
     (typeof parsed.sessionId === 'string' && parsed.sessionId.trim()) ||
     (typeof parsed.id === 'string' && parsed.id.trim()) ||
@@ -72,6 +78,7 @@ export function parseGeminiFile(filePath: string): UnifiedMessage[] {
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i] as Record<string, unknown>;
     if (!m || typeof m !== 'object') continue;
+    if (m.type === 'user' || m.role === 'user') title.user(m.content);
     if (m.type !== 'gemini' && m.role !== 'model' && m.role !== 'assistant') continue;
 
     const tok = m.tokens as Record<string, unknown> | undefined;
@@ -80,18 +87,18 @@ export function parseGeminiFile(filePath: string): UnifiedMessage[] {
     const rawModel =
       (typeof m.model === 'string' && m.model.trim()) ||
       (typeof parsed.model === 'string' && parsed.model.trim()) ||
-      'gemini-2.5-pro';
-    if (isPlaceholderOrSyntheticModel(rawModel)) continue;
+      'unknown';
+    if (rawModel !== 'unknown' && isPlaceholderOrSyntheticModel(rawModel)) continue;
 
     const rawInput = safeNonNegInt(tok.input ?? tok.inputTokens ?? tok.promptTokenCount);
-    const cached = safeNonNegInt(tok.cached ?? tok.cachedTokens ?? tok.cachedContentTokenCount);
+    const cached = Math.min(rawInput, safeNonNegInt(tok.cached ?? tok.cachedTokens ?? tok.cachedContentTokenCount));
     const output = safeNonNegInt(tok.output ?? tok.outputTokens ?? tok.candidatesTokenCount);
     const reasoning = safeNonNegInt(tok.thoughts ?? tok.thoughtsTokenCount ?? tok.reasoning);
     const tool = safeNonNegInt(tok.tool ?? tok.toolUsePromptTokenCount);
 
     // Gemini CLI `input` is typically inclusive of `cached` when cached <= input
-    const freshInput = cached <= rawInput ? rawInput - cached : rawInput;
-    const totalOut = output + tool;
+    const freshInput = rawInput - cached + tool;
+    const totalOut = output;
     if (freshInput === 0 && totalOut === 0 && cached === 0 && reasoning === 0) continue;
 
     const tsMs = parseTimestampMs(m.timestamp ?? m.createdAt ?? parsed.lastUpdated) ?? file.mtimeMs;
@@ -120,7 +127,7 @@ export function parseGeminiFile(filePath: string): UnifiedMessage[] {
         cacheWrite1h: 0,
         reasoning,
       },
-      cacheDataComplete: true,
+      cacheDataComplete: tok.cached != null || tok.cachedTokens != null || tok.cachedContentTokenCount != null || tok.cache_read_input_tokens != null,
       costUsd: 0,
       costSource: 'unpriced',
       workspaceKey: ws.key,
@@ -129,14 +136,15 @@ export function parseGeminiFile(filePath: string): UnifiedMessage[] {
     });
   }
 
-  return out;
+  return title.apply(out);
 }
 
 function parseGeminiJsonl(content: string, fallbackSessionId: string, fallbackTs: number): UnifiedMessage[] {
   const perTurn: UnifiedMessage[] = [];
   const summaryFallback: UnifiedMessage[] = [];
+  const titles = new Map<string,SessionTitle>();
   let sessionId = fallbackSessionId;
-  let lastModel = 'gemini-2.5-pro';
+  let lastModel = 'unknown';
 
   const lines = content.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -149,8 +157,13 @@ function parseGeminiJsonl(content: string, fallbackSessionId: string, fallbackTs
       continue;
     }
 
+    if (!obj) continue;
     if (typeof obj.session_id === 'string' && obj.session_id.trim()) sessionId = obj.session_id.trim();
     if (typeof obj.sessionId === 'string' && obj.sessionId.trim()) sessionId = obj.sessionId.trim();
+    const title = titles.get(sessionId) ?? new SessionTitle();
+    titles.set(sessionId,title);
+    title.set(obj.title ?? obj.summary);
+    if (obj.role === 'user' || obj.type === 'user') title.user(obj.content ?? obj.message);
     if (typeof obj.model === 'string' && obj.model.trim()) lastModel = obj.model.trim();
 
     const tsMs = parseTimestampMs(obj.timestamp ?? obj.time) ?? fallbackTs;
@@ -160,10 +173,10 @@ function parseGeminiJsonl(content: string, fallbackSessionId: string, fallbackTs
     if (obj.tokens && typeof obj.tokens === 'object') {
       const tok = obj.tokens as Record<string, unknown>;
       const rawInput = safeNonNegInt(tok.input ?? tok.inputTokens);
-      const cached = safeNonNegInt(tok.cached ?? tok.cachedTokens);
+      const cached = Math.min(rawInput, safeNonNegInt(tok.cached ?? tok.cachedTokens));
       const output = safeNonNegInt(tok.output ?? tok.outputTokens);
       const reasoning = safeNonNegInt(tok.thoughts ?? tok.reasoning);
-      const freshInput = cached <= rawInput ? rawInput - cached : rawInput;
+      const freshInput = rawInput - cached + safeNonNegInt(tok.tool ?? tok.toolUsePromptTokenCount);
       if (freshInput === 0 && output === 0 && cached === 0 && reasoning === 0) continue;
 
       const modelId = normalizeModelId(lastModel);
@@ -184,7 +197,7 @@ function parseGeminiJsonl(content: string, fallbackSessionId: string, fallbackTs
           cacheWrite1h: 0,
           reasoning,
         },
-        cacheDataComplete: true,
+        cacheDataComplete: tok.cached != null || tok.cachedTokens != null || tok.cachedContentTokenCount != null || tok.cache_read_input_tokens != null,
         costUsd: 0,
         costSource: 'unpriced',
         dedupKey: `gemini:${sessionId}:turn:${i}:${tsMs}`,
@@ -201,10 +214,10 @@ function parseGeminiJsonl(content: string, fallbackSessionId: string, fallbackTs
           const tok = (mStat?.tokens as Record<string, unknown> | undefined) ?? mStat;
           if (!tok || typeof tok !== 'object') continue;
           const rawInput = safeNonNegInt(tok.prompt ?? tok.input ?? tok.input_tokens);
-          const cached = safeNonNegInt(tok.cached ?? tok.cache_read_input_tokens);
+          const cached = Math.min(rawInput, safeNonNegInt(tok.cached ?? tok.cache_read_input_tokens));
           const output = safeNonNegInt(tok.candidates ?? tok.output ?? tok.output_tokens);
           const reasoning = safeNonNegInt(tok.thoughts);
-          const freshInput = cached <= rawInput ? rawInput - cached : rawInput;
+          const freshInput = rawInput - cached;
           if (freshInput === 0 && output === 0 && cached === 0 && reasoning === 0) continue;
           const modelId = normalizeModelId(mName);
           summaryFallback.push({
@@ -224,7 +237,7 @@ function parseGeminiJsonl(content: string, fallbackSessionId: string, fallbackTs
               cacheWrite1h: 0,
               reasoning,
             },
-            cacheDataComplete: true,
+            cacheDataComplete: tok.cached != null || tok.cachedTokens != null || tok.cachedContentTokenCount != null || tok.cache_read_input_tokens != null,
             costUsd: 0,
             costSource: 'unpriced',
             dedupKey: `gemini:${sessionId}:stats:${modelId}`,
@@ -232,9 +245,9 @@ function parseGeminiJsonl(content: string, fallbackSessionId: string, fallbackTs
         }
       } else {
         const rawInput = safeNonNegInt(stats.input_tokens ?? stats.input);
-        const cached = safeNonNegInt(stats.cached ?? stats.cached_input_tokens);
+        const cached = Math.min(rawInput, safeNonNegInt(stats.cached ?? stats.cached_input_tokens));
         const output = safeNonNegInt(stats.output_tokens ?? stats.output);
-        const freshInput = cached <= rawInput ? rawInput - cached : rawInput;
+        const freshInput = rawInput - cached;
         if (freshInput > 0 || output > 0 || cached > 0) {
           const modelId = normalizeModelId(lastModel);
           summaryFallback.push({
@@ -254,7 +267,7 @@ function parseGeminiJsonl(content: string, fallbackSessionId: string, fallbackTs
               cacheWrite1h: 0,
               reasoning: 0,
             },
-            cacheDataComplete: true,
+            cacheDataComplete: stats.cached != null || stats.cached_input_tokens != null,
             costUsd: 0,
             costSource: 'unpriced',
             dedupKey: `gemini:${sessionId}:stats-flat:${modelId}`,
@@ -264,7 +277,9 @@ function parseGeminiJsonl(content: string, fallbackSessionId: string, fallbackTs
     }
   }
 
-  return perTurn.length > 0 ? perTurn : summaryFallback;
+  const covered = new Set(perTurn.map(m => m.sessionId));
+  return [...perTurn, ...summaryFallback.filter(m => !covered.has(m.sessionId))]
+    .map(m => ({...m, sessionTitle: titles.get(m.sessionId)?.value}));
 }
 
 /**
@@ -289,6 +304,7 @@ export function parseCopilotOtelFile(filePath: string): UnifiedMessage[] {
       continue;
     }
 
+    if (!obj) continue;
     const attrs = (obj.attributes as Record<string, unknown> | undefined) ?? obj;
     const rawModel =
       (typeof attrs['gen_ai.response.model'] === 'string' && attrs['gen_ai.response.model']) ||
@@ -298,7 +314,7 @@ export function parseCopilotOtelFile(filePath: string): UnifiedMessage[] {
     if (!rawModel || isPlaceholderOrSyntheticModel(rawModel)) continue;
 
     const rawInput = safeNonNegInt(attrs['gen_ai.usage.input_tokens'] ?? attrs.input_tokens);
-    const output = safeNonNegInt(attrs['gen_ai.usage.output_tokens'] ?? attrs.output_tokens);
+    const rawOutput = safeNonNegInt(attrs['gen_ai.usage.output_tokens'] ?? attrs.output_tokens);
     const cacheRead = safeNonNegInt(
       attrs['gen_ai.usage.cache_read.input_tokens'] ??
         attrs['gen_ai.usage.cache_read_input_tokens'] ??
@@ -311,6 +327,7 @@ export function parseCopilotOtelFile(filePath: string): UnifiedMessage[] {
     );
     const reasoning = safeNonNegInt(attrs['gen_ai.usage.reasoning_tokens']);
 
+    const output = Math.max(0, rawOutput - reasoning);
     const freshInput = cacheRead + cacheWrite <= rawInput ? rawInput - cacheRead - cacheWrite : rawInput;
     if (freshInput === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0 && reasoning === 0) continue;
 
@@ -348,7 +365,8 @@ export function parseCopilotOtelFile(filePath: string): UnifiedMessage[] {
         cacheWrite1h: 0,
         reasoning,
       },
-      cacheDataComplete: true,
+      cacheDataComplete: (attrs['gen_ai.usage.cache_read.input_tokens'] ?? attrs['gen_ai.usage.cache_read_input_tokens'] ?? attrs.cache_read_tokens) != null,
+      sessionTitle: cleanTitle(attrs['session.title'] ?? obj.title),
       costUsd: 0,
       costSource: 'unpriced',
       dedupKey,
@@ -367,19 +385,23 @@ export function parseCopilotSessionDb(dbPath: string): UnifiedMessage[] {
     const colNames = new Set(cols.map((c) => c.name.toLowerCase()));
     if (!colNames.has('input_tokens') && !colNames.has('usage_json')) return out;
 
-    const rows = db.prepare('SELECT * FROM turns').all() as Array<Record<string, unknown>>;
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      if (!r) continue;
+    const fields = ['id','model','session_id','title','created_at','timestamp','input_tokens','output_tokens',
+      'cache_read_tokens','cached_input_tokens','cache_write_tokens','usage_json','cost'].filter(c => colNames.has(c));
+    let i = 0;
+    for (const row of db.prepare('SELECT ' + fields.join(',') + ' FROM turns').iterate()) {
+      i++;
+      const usage = typeof row.usage_json === 'string' ? parseObject(row.usage_json) : undefined;
+      const r: Record<string,unknown> = {...usage, ...Object.fromEntries(Object.entries(row).filter(([,v]) => v != null))};
       const rawModel = typeof r.model === 'string' ? r.model.trim() : '';
       if (!rawModel || isPlaceholderOrSyntheticModel(rawModel)) continue;
-      const input = safeNonNegInt(r.input_tokens);
-      const output = safeNonNegInt(r.output_tokens);
-      const cacheRead = safeNonNegInt(r.cache_read_tokens ?? r.cached_input_tokens);
-      const cacheWrite = safeNonNegInt(r.cache_write_tokens);
+      const rawInput = safeNonNegInt(r.input_tokens ?? r.inputTokens);
+      const output = safeNonNegInt(r.output_tokens ?? r.outputTokens);
+      const cacheRead = safeNonNegInt(r.cache_read_tokens ?? r.cached_input_tokens ?? r.cacheReadTokens);
+      const cacheWrite = safeNonNegInt(r.cache_write_tokens ?? r.cacheWriteTokens);
+      const input = r.cached_input_tokens != null ? Math.max(0,rawInput - cacheRead - cacheWrite) : rawInput;
       if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) continue;
 
-      const tsMs = parseTimestampMs(r.created_at ?? r.timestamp) ?? Date.now();
+      const tsMs = parseTimestampMs(r.created_at ?? r.timestamp) ?? fs.statSync(dbPath).mtimeMs;
       const { date, hour } = toLocalDateAndHour(tsMs);
       const modelId = normalizeModelId(rawModel);
       const sessionId = String(r.session_id ?? 'copilot-db');
@@ -393,7 +415,8 @@ export function parseCopilotSessionDb(dbPath: string): UnifiedMessage[] {
         date,
         hour,
         tokens: { input, output, cacheRead, cacheWrite, cacheWrite1h: 0, reasoning: 0 },
-        cacheDataComplete: colNames.has('cache_read_tokens') || colNames.has('cached_input_tokens'),
+        sessionTitle: cleanTitle(r.title),
+        cacheDataComplete: (r.cache_read_tokens ?? r.cached_input_tokens ?? r.cacheReadTokens) != null,
         costUsd: typeof r.cost === 'number' && Number.isFinite(r.cost) && r.cost > 0 ? r.cost : 0,
         costSource: typeof r.cost === 'number' && r.cost > 0 ? 'provider' : 'unpriced',
         dedupKey: `copilot-db:${sessionId}:${String(r.id ?? i)}`,
@@ -428,12 +451,17 @@ export function parseClineFamilyFile(
   }
   if (!Array.isArray(items)) return [];
 
+  const title = new SessionTitle();
+  let ws: ReturnType<typeof normalizeWorkspace> = {};
   const sessionId = path.basename(path.dirname(filePath)) || 'task';
   const out: UnifiedMessage[] = [];
 
   for (let i = 0; i < items.length; i++) {
     const entry = items[i] as Record<string, unknown>;
     if (!entry || typeof entry !== 'object') continue;
+    title.set(entry.taskTitle ?? entry.title);
+    if (entry.say === 'text' && i === 0) title.user(entry.text);
+    if (!ws.key && typeof entry.cwd === 'string') ws = normalizeWorkspace(entry.cwd);
     if (entry.say !== 'api_req_started' || typeof entry.text !== 'string') continue;
 
     let payload: Record<string, unknown>;
@@ -443,6 +471,7 @@ export function parseClineFamilyFile(
       continue;
     }
 
+    if (!payload) continue;
     const rawIn = safeNonNegInt(payload.tokensIn);
     const outTok = safeNonNegInt(payload.tokensOut);
     const cacheRead = safeNonNegInt(payload.cacheReads);
@@ -458,7 +487,7 @@ export function parseClineFamilyFile(
       (typeof payload.model === 'string' && payload.model.trim()) ||
       (typeof payload.apiModelId === 'string' && payload.apiModelId.trim()) ||
       'unknown';
-    if (rawModel === 'unknown' || isPlaceholderOrSyntheticModel(rawModel)) continue;
+    if (rawModel !== 'unknown' && isPlaceholderOrSyntheticModel(rawModel)) continue;
 
     const modelId = normalizeModelId(rawModel);
     const providerId = inferProviderFromModel(
@@ -472,7 +501,7 @@ export function parseClineFamilyFile(
     if (totalTokensHint > 0 && rawIn + outTok === totalTokensHint && cacheRead + cacheWrite <= rawIn) {
       freshInput = rawIn - cacheRead - cacheWrite;
     } else if (
-      providerId !== 'anthropic' &&
+      !totalTokensHint && providerId !== 'anthropic' &&
       cacheRead > 0 &&
       cacheWrite === 0 &&
       rawIn >= cacheRead
@@ -500,14 +529,15 @@ export function parseClineFamilyFile(
         cacheWrite1h: 0,
         reasoning: 0,
       },
-      cacheDataComplete: true,
+      workspaceKey: ws.key, workspaceLabel:ws.label,
+      cacheDataComplete: payload.cacheReads != null,
       costUsd: reportedCost,
       costSource: reportedCost > 0 ? 'provider' : 'unpriced',
       dedupKey: `${client}:${sessionId}:${tsMs}:${i}`,
     });
   }
 
-  return out;
+  return title.apply(out);
 }
 
 /**
@@ -521,7 +551,8 @@ export function parseGenericAgentJsonl(
   const file = readSmallTextFile(filePath);
   if (!file) return [];
 
-  const sessionId = path.basename(filePath, path.extname(filePath)) || client;
+  const title = new SessionTitle();
+  const sessionId = client === 'kimi' ? path.basename(path.dirname(filePath)) : path.basename(filePath, path.extname(filePath)) || client;
   const out: UnifiedMessage[] = [];
   const seen = new Set<string>();
   const lines = file.content.split(/\r?\n/);
@@ -537,8 +568,11 @@ export function parseGenericAgentJsonl(
     }
 
     // Locate usage object across common local agent JSONL shapes
+    if (!obj) continue;
     const msg = (obj.message as Record<string, unknown> | undefined) ?? obj;
     const payload = (obj.payload as Record<string, unknown> | undefined) ?? msg;
+    title.set(obj.sessionTitle ?? obj.title);
+    if (msg.role === 'user') title.user(msg.content);
     const usage =
       (msg.usage as Record<string, unknown> | undefined) ??
       (payload.usage as Record<string, unknown> | undefined) ??
@@ -619,14 +653,14 @@ export function parseGenericAgentJsonl(
         cacheWrite1h: 0,
         reasoning,
       },
-      cacheDataComplete: true,
+      cacheDataComplete: (usage.cacheRead ?? usage.cache_read ?? usage.cache_read_input_tokens ?? usage.input_cache_read ?? usage.cached_tokens) != null,
       costUsd: reportedCost,
       costSource: reportedCost > 0 ? 'provider' : 'unpriced',
       dedupKey,
     });
   }
 
-  return out;
+  return title.apply(out);
 }
 
 /**
@@ -658,6 +692,7 @@ export function parseHermesDb(dbPath: string): UnifiedMessage[] {
         modelId,
         rawModelId: rawModel,
         providerId: inferProviderFromModel(modelId),
+        sessionTitle: cleanTitle(r.title),
         sessionId: String(r.id ?? 'hermes'),
         timestampMs: tsMs,
         date,

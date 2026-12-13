@@ -7,7 +7,10 @@ interface OceanicHeatmapProps {
 }
 
 export function OceanicHeatmap({ days }: OceanicHeatmapProps) {
-  const [focusedDay, setFocusedDay] = useState<HeatmapDay | null>(null);
+  const [focused, setFocused] = useState<number | null>(null);
+  const hourly = days[0]?.hour !== undefined;
+  const focusedDay = focused === null ? undefined : days[focused];
+  const label = (d: HeatmapDay) => d.hour === undefined ? d.date : String(d.hour).padStart(2,'0') + ':00';
 
   const activeDaysCount = days.filter((d) => d.tokens > 0).length;
   const latestActive =
@@ -17,12 +20,12 @@ export function OceanicHeatmap({ days }: OceanicHeatmapProps) {
     null;
 
   return (
-    <section className="card panel-body stagger-item" aria-label="近一年活跃热力图">
+    <section className="card panel-body stagger-item" aria-label={hourly ? '今日分时热力图' : '近一年活跃热力图'}>
       <div className="panel-header">
         <div className="panel-title-group">
-          <h2 className="panel-title">365 天活跃节律热力图</h2>
+          <h2 className="panel-title">{hourly ? '今日分时热力图' : '365 天活跃节律热力图'}</h2>
           <p className="panel-subtitle">
-            过去 12 个月共 {activeDaysCount} 天存在活跃 Agent 调用（按当前 Agent 筛选实时联动）
+            {hourly ? `今日已有 ${activeDaysCount} 个活跃小时` : `近一年有 ${activeDaysCount} 个活跃日`} · 按所选 Agent 的 Token 吞吐着色
           </p>
         </div>
 
@@ -39,7 +42,7 @@ export function OceanicHeatmap({ days }: OceanicHeatmapProps) {
             }}
             aria-live="polite"
           >
-            <strong style={{ color: 'var(--text-primary)' }}>{latestActive.date}</strong> ·{' '}
+            <strong style={{ color: 'var(--text-primary)' }}>{label(latestActive)}</strong> ·{' '}
             {formatCompactTokens(latestActive.tokens)} tok · {formatUsd(latestActive.costUsd)} · 命中{' '}
             {formatHitRate(latestActive.cacheHitRate)}
           </div>
@@ -47,23 +50,24 @@ export function OceanicHeatmap({ days }: OceanicHeatmapProps) {
       </div>
 
       <div className="heatmap-scroll">
-        <div className="heatmap-grid" role="grid" aria-label="365 天用量网格">
-          {days.map((d) => (
+        <div className={hourly ? 'hour-grid' : 'heatmap-grid'} role="group" aria-label="用量分布">
+          {days.map((d, i) => (
             <button
-              key={d.date}
+              key={label(d)}
               type="button"
               className="heat-cell"
               data-level={d.level}
-              onMouseEnter={() => setFocusedDay(d)}
-              onFocus={() => setFocusedDay(d)}
-              aria-label={`${d.date}: ${formatCompactTokens(d.tokens)} tokens, ${formatUsd(d.costUsd)}`}
-            />
+              onMouseEnter={() => setFocused(i)}
+              onFocus={() => setFocused(i)}
+              aria-label={`${label(d)}: ${formatCompactTokens(d.tokens)} tokens, ${formatUsd(d.costUsd)}`}
+              onClick={() => setFocused(i)}
+            >{hourly && label(d)}</button>
           ))}
         </div>
       </div>
 
       <div className="heatmap-footer">
-        <span>悬停或键盘聚焦任意日期方块查看当日吞吐、估算成本与缓存命中率</span>
+        <span>悬停、轻触或聚焦方块查看吞吐、估算成本与命中率</span>
         <div className="heatmap-scale" aria-hidden="true">
           <span>低</span>
           <span className="heatmap-swatch" style={{ background: 'var(--heat-0)' }} />

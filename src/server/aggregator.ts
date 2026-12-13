@@ -104,14 +104,13 @@ function parseYmd(ymd?: string): string | undefined {
   return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : undefined;
 }
 
-function resolveDateRange(filters: AggregationFilters): {
+function resolveDateRange(filters: AggregationFilters, now: Date): {
   since?: string;
   until?: string;
   prevSince?: string;
   prevUntil?: string;
   daysResolved: number | 'all';
 } {
-  const now = new Date();
   const explicitSince = parseYmd(filters.since);
   const explicitUntil = parseYmd(filters.until);
 
@@ -130,7 +129,7 @@ function resolveDateRange(filters: AggregationFilters): {
       until: explicitUntil,
       prevSince,
       prevUntil,
-      daysResolved: filters.days ?? 'all',
+      daysResolved: explicitSince && explicitUntil ? 1 + (Date.parse(explicitUntil) - Date.parse(explicitSince)) / 86_400_000 : 'all',
     };
   }
 
@@ -190,12 +189,13 @@ function buildRecentDateAxis(endDateStr: string, length: number): string[] {
   return dates;
 }
 
-function buildSessions(messages: UnifiedMessage[], limit: number): SessionSummary[] {
+function buildSessions(messages: UnifiedMessage[], limit: number, withTopCost = false): SessionSummary[] {
   const bySession = new Map<
     string,
     {
       client: AgentId;
       sessionId: string;
+      sessionTitle?: string;
       models: Set<string>;
       workspaceLabel?: string;
       firstSeenMs: number;
@@ -220,6 +220,7 @@ function buildSessions(messages: UnifiedMessage[], limit: number): SessionSummar
       };
       bySession.set(key, entry);
     }
+    entry.sessionTitle ??= m.sessionTitle;
     entry.models.add(m.modelId);
     if (!entry.workspaceLabel && m.workspaceLabel) entry.workspaceLabel = m.workspaceLabel;
     if (m.timestampMs < entry.firstSeenMs) entry.firstSeenMs = m.timestampMs;
@@ -231,6 +232,7 @@ function buildSessions(messages: UnifiedMessage[], limit: number): SessionSummar
   for (const s of bySession.values()) {
     sessions.push({
       sessionId: s.sessionId,
+      sessionTitle: s.sessionTitle,
       client: s.client,
       clientLabel: AGENT_LABELS[s.client],
       models: Array.from(s.models).sort(),
@@ -246,11 +248,17 @@ function buildSessions(messages: UnifiedMessage[], limit: number): SessionSummar
     });
   }
 
-  sessions.sort((a, b) => b.lastSeenMs - a.lastSeenMs || b.totalTokens - a.totalTokens);
-  return sessions.slice(0, limit);
+  sessions.sort((a, b) => b.lastSeenMs - a.lastSeenMs || b.totalTokens - a.totalTokens
+    || a.client.localeCompare(b.client) || a.sessionId.localeCompare(b.sessionId));
+  const recent = sessions.slice(0, limit);
+  if (!withTopCost || sessions.length <= limit) return recent;
+  const costly = sessions.sort((a,b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens).slice(0, 15);
+  return [...new Set([...recent, ...costly])];
 }
 
 function buildTimeline(messages: UnifiedMessage[], since?: string, until?: string): TimelineBucket[] {
+  // 24 wall-clock slots. DST gaps stay empty, both occurrences of a repeated hour add up.
+  const singleDay = since !== undefined && since === until;
   const byDate = new Map<
     string,
     {
@@ -260,10 +268,11 @@ function buildTimeline(messages: UnifiedMessage[], since?: string, until?: strin
   >();
 
   for (const m of messages) {
-    let bucket = byDate.get(m.date);
+    const key = singleDay ? String(m.hour) : m.date;
+    let bucket = byDate.get(key);
     if (!bucket) {
       bucket = { acc: new CacheAccumulator(), byClient: {} };
-      byDate.set(m.date, bucket);
+      byDate.set(key, bucket);
     }
     bucket.acc.add(m);
     const c = bucket.byClient[m.client] ?? { tokens: 0, costUsd: 0 };
@@ -274,7 +283,9 @@ function buildTimeline(messages: UnifiedMessage[], since?: string, until?: strin
 
   // Fill continuous day axis when range is bounded (<= 120 days) so rhythm chart never shows jagged gaps
   let dates: string[];
-  if (since && until) {
+  if (singleDay) {
+    dates = Array.from({length: 24}, (_, hour) => String(hour));
+  } else if (since && until) {
     const start = new Date(`${since}T00:00:00`);
     const end = new Date(`${until}T00:00:00`);
     const span = Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1;
@@ -290,11 +301,12 @@ function buildTimeline(messages: UnifiedMessage[], since?: string, until?: strin
     dates = Array.from(byDate.keys()).sort();
   }
 
-  return dates.map((date) => {
-    const b = byDate.get(date);
+  return dates.map((key) => {
+    const b = byDate.get(key);
+    const time = singleDay ? {date: since, hour: Number(key)} : {date: key};
     if (!b) {
       return {
-        date,
+        ...time,
         input: 0,
         cacheRead: 0,
         cacheWrite: 0,
@@ -309,7 +321,7 @@ function buildTimeline(messages: UnifiedMessage[], since?: string, until?: strin
     }
     const cm = b.acc.toCacheMetrics();
     return {
-      date,
+      ...time,
       input: b.acc.tokens.input,
       cacheRead: b.acc.tokens.cacheRead,
       cacheWrite: b.acc.tokens.cacheWrite,
@@ -324,8 +336,7 @@ function buildTimeline(messages: UnifiedMessage[], since?: string, until?: strin
   });
 }
 
-function buildHeatmap(messagesForClientFilter: UnifiedMessage[]): HeatmapDay[] {
-  const today = new Date();
+function buildHeatmap(messagesForClientFilter: UnifiedMessage[], today: Date): HeatmapDay[] {
   const daysBack = 364;
   const startStr = localDateOffset(today, -daysBack);
   const endStr = localDateOffset(today, 0);
@@ -390,18 +401,24 @@ export function aggregateDashboard(
   const groupBy: GroupByStrategy = filters.groupBy ?? 'client,model';
   const selectedClients = (filters.clients ?? []).filter(Boolean);
   const selectedSet = new Set<AgentId>(selectedClients);
-  const { since, until, prevSince, prevUntil, daysResolved } = resolveDateRange(filters);
+  const now = new Date();
+  const { since, until, prevSince, prevUntil, daysResolved } = resolveDateRange(filters, now);
+  const singleDay = since !== undefined && since === until;
+  // Local today through this instant vs yesterday through the same clock time.
+  const compareClock = singleDay && since === localDateOffset(now, 0);
+  const clockMs = (d: Date) => ((d.getHours() * 60 + d.getMinutes()) * 60 + d.getSeconds()) * 1000 + d.getMilliseconds();
 
   // Messages matching the date window (used to populate availableClients pills accurately)
-  const dateFiltered = scan.messages.filter((m) => inDateRange(m.date, since, until));
+  const dateFiltered = scan.messages.filter((m) => m.timestampMs <= now.getTime() && inDateRange(m.date, since, until));
 
   const availableCounts = new Map<AgentId, number>();
   for (const m of dateFiltered) {
     availableCounts.set(m.client, (availableCounts.get(m.client) ?? 0) + 1);
   }
+  for (const id of selectedSet) if (!availableCounts.has(id)) availableCounts.set(id, 0);
   const availableClients = Array.from(availableCounts.entries())
     .map(([id, messages]) => ({ id, label: AGENT_LABELS[id], messages }))
-    .sort((a, b) => b.messages - a.messages);
+    .sort((a, b) => b.messages - a.messages || a.id.localeCompare(b.id));
 
   // Messages matching client filter across all dates (for 365-day heatmap & previous period delta)
   const clientFilteredAllDates =
@@ -436,13 +453,21 @@ export function aggregateDashboard(
   // Previous-period comparison delta
   let previousPeriodDelta: PeriodDelta | null = null;
   if (prevSince && prevUntil) {
-    const prevMessages = clientFilteredAllDates.filter((m) => inDateRange(m.date, prevSince, prevUntil));
+    const prevMessages = clientFilteredAllDates.filter((m) => inDateRange(m.date, prevSince, prevUntil)
+      && m.timestampMs <= now.getTime() && (!compareClock || clockMs(new Date(m.timestampMs)) <= clockMs(now)));
     if (prevMessages.length > 0) {
       const prevAcc = new CacheAccumulator();
       for (const m of prevMessages) prevAcc.add(m);
       const prevTokens = sumTokens(prevAcc.tokens);
       const prevCache = prevAcc.toCacheMetrics();
       previousPeriodDelta = {
+        savingsUsdDiff: grandCacheMetrics.netCacheSavingsUsd - prevCache.netCacheSavingsUsd,
+        callsDiff: grandAcc.messageCount - prevAcc.messageCount,
+        sessionsDiff: activeSessions.size - new Set(prevMessages.map(m => JSON.stringify([m.client, m.sessionId]))).size,
+        agentsDiff: activeAgentsSet.size - new Set(prevMessages.map(m => m.client)).size,
+        modelsDiff: activeModelsSet.size - new Set(prevMessages.map(m => m.modelId)).size,
+        reuseDiff: grandCacheMetrics.reuseMultiplier !== null && prevCache.reuseMultiplier !== null
+          ? grandCacheMetrics.reuseMultiplier - prevCache.reuseMultiplier : null,
         tokensPct: prevTokens > 0 ? ((grandTotalTokens - prevTokens) / prevTokens) * 100 : null,
         costPct: prevAcc.costUsd > 0 ? ((grandAcc.costUsd - prevAcc.costUsd) / prevAcc.costUsd) * 100 : null,
         hitRateDiff:
@@ -514,12 +539,13 @@ export function aggregateDashboard(
       shareOfTokens: grandTotalTokens > 0 ? totalTokens / grandTotalTokens : 0,
     });
   }
-  agents.sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
+  agents.sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens || a.id.localeCompare(b.id));
 
   // Breakdown rows grouped by selected strategy
   const sparkEndDate =
     until ?? (active.length > 0 ? active[active.length - 1]!.date : toLocalDateAndHour(Date.now()).date);
-  const sparkAxis = buildRecentDateAxis(sparkEndDate, 14);
+  const sparkAxis = singleDay ? Array.from({length: 24}, (_, i) => String(i))
+    : buildRecentDateAxis(sparkEndDate, daysResolved === 'all' ? 14 : Math.min(daysResolved, 90));
   const sparkIndex = new Map<string, number>(sparkAxis.map((d, i) => [d, i]));
 
   const rowMap = new Map<
@@ -555,7 +581,7 @@ export function aggregateDashboard(
         costSources: new Map<CostSource, number>(),
         pricingMatchedKey: m.pricingMatchedKey,
         sessions: new Set<string>(),
-        sparkline: new Array<number>(14).fill(0),
+        sparkline: new Array<number>(sparkAxis.length).fill(0),
       };
       rowMap.set(key, r);
     }
@@ -567,7 +593,7 @@ export function aggregateDashboard(
     if (!r.pricingMatchedKey && m.pricingMatchedKey) r.pricingMatchedKey = m.pricingMatchedKey;
     r.sessions.add(JSON.stringify([m.client, m.sessionId]));
 
-    const si = sparkIndex.get(m.date);
+    const si = sparkIndex.get(singleDay ? String(m.hour) : m.date);
     if (si !== undefined) {
       r.sparkline[si] = (r.sparkline[si] ?? 0) + sumTokens(m.tokens);
     }
@@ -610,7 +636,7 @@ export function aggregateDashboard(
     });
   }
 
-  rows.sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
+  rows.sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens || a.key.localeCompare(b.key));
 
   // Timeline
   const timeline = buildTimeline(active, since, until);
@@ -632,10 +658,13 @@ export function aggregateDashboard(
   }));
 
   // 365-day oceanic heatmap
-  const heatmap = buildHeatmap(clientFilteredAllDates);
+  const peak = Math.max(1, ...hourly.map(h => h.tokens));
+  const heatmap = singleDay
+    ? hourly.map((h): HeatmapDay => ({...h, date: since, level: Math.ceil(4 * h.tokens / peak) as HeatmapDay['level']}))
+    : buildHeatmap(clientFilteredAllDates.filter(m => m.timestampMs <= now.getTime()), now);
 
   // Recent / heavy sessions
-  const sessions = buildSessions(active, 100);
+  const sessions = buildSessions(active, 100, true);
 
   const privacyGuarantee: PrivacyGuarantee = {
     localOnly: true,
@@ -651,12 +680,13 @@ export function aggregateDashboard(
   };
 
   return {
-    generatedAt: new Date().toISOString(),
+    generatedAt: now.toISOString(),
     scanDurationMs: scan.scanDurationMs,
     cacheHitFiles: scan.cacheHitFiles,
     reparsedFiles: scan.reparsedFiles,
     privacyGuarantee,
     filters: {
+      granularity: singleDay ? 'hour' : 'day',
       days: daysResolved,
       since,
       until,
@@ -679,17 +709,18 @@ export function getModelDetail(
   scan: ScanResult,
   filters: AggregationFilters,
   rowKey: string,
+  payload = aggregateDashboard(scan, filters),
 ): ModelDetailPayload | null {
-  const payload = aggregateDashboard(scan, filters);
   const row = payload.rows.find((r) => r.key === rowKey);
   if (!row) return null;
 
   const groupBy: GroupByStrategy = filters.groupBy ?? 'client,model';
   const selectedSet = new Set<AgentId>((filters.clients ?? []).filter(Boolean));
-  const { since, until } = resolveDateRange(filters);
+  const { since, until } = payload.filters;
+  const cutoff = Date.parse(payload.generatedAt);
 
   const matched = scan.messages.filter((m) => {
-    if (!inDateRange(m.date, since, until)) return false;
+    if (m.timestampMs > cutoff || !inDateRange(m.date, since, until)) return false;
     if (selectedSet.size > 0 && !selectedSet.has(m.client)) return false;
     return buildGroupKey(m, groupBy) === rowKey;
   });

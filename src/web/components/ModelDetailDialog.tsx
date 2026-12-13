@@ -1,3 +1,5 @@
+import { SessionIdentity } from './SessionIdentity.js';
+import { CadenceChart } from './CadenceChart.js';
 import { useEffect, useRef, useState } from 'react';
 import { X } from '@phosphor-icons/react';
 import type { AgentId, BreakdownRow, GroupByStrategy, ModelDetailPayload } from '../../shared/types.js';
@@ -14,6 +16,7 @@ import {
 
 interface ModelDetailDialogProps {
   row: BreakdownRow | null;
+  asOf: string;
   days: number | 'all';
   clients: AgentId[];
   groupBy: GroupByStrategy;
@@ -23,6 +26,7 @@ interface ModelDetailDialogProps {
 
 export function ModelDetailDialog({
   row,
+  asOf,
   days,
   clients,
   groupBy,
@@ -43,8 +47,10 @@ export function ModelDetailDialog({
     }
     const controller = new AbortController();
     setLoading(true);
+    setDetail(null);
     const params = new URLSearchParams({
       key: row.key,
+      asOf,
       days: String(days),
       groupBy,
     });
@@ -63,7 +69,7 @@ export function ModelDetailDialog({
       });
 
     return () => controller.abort();
-  }, [row, days, clients, groupBy]);
+  }, [row, asOf, days, clients, groupBy]);
 
   const activeRow = detail?.row ?? row;
 
@@ -99,7 +105,7 @@ export function ModelDetailDialog({
                 <span>{activeRow.modelId}</span>
               </h2>
               <p className="dialog-subtitle">
-                厂商：{activeRow.providerId} · 计价来源：{activeRow.costSource}
+                厂商：{activeRow.providers.join(' / ')} · 计价来源：{activeRow.costSource}
                 {activeRow.pricingMatchedKey ? ` (${activeRow.pricingMatchedKey})` : ''} · 共{' '}
                 {activeRow.messageCount.toLocaleString()} 次调用
               </p>
@@ -117,7 +123,7 @@ export function ModelDetailDialog({
                 <span className="mono" style={{ fontSize: '1.15rem', fontWeight: 700 }}>
                   {formatUsd(activeRow.costUsd)}{' '}
                   <span style={{ color: 'var(--status-emerald-text)', fontSize: '0.84rem' }}>
-                    (省 {formatUsd(activeRow.cacheMetrics.netCacheSavingsUsd)})
+                    (净节省 {formatUsd(activeRow.cacheMetrics.netCacheSavingsUsd)})
                   </span>
                 </span>
               </div>
@@ -156,6 +162,7 @@ export function ModelDetailDialog({
               </div>
             ) : detail ? (
               <>
+                <CadenceChart timeline={detail.dailyBreakdown} />
                 {detail.rawModelCounts.length > 0 && (
                   <div>
                     <h3 style={{ margin: '0 0 8px', fontSize: '0.88rem' }}>
@@ -185,13 +192,10 @@ export function ModelDetailDialog({
                     <div className="source-list">
                       {detail.sessions.slice(0, 8).map((s) => (
                         <div key={`${s.client}:${s.sessionId}`} className="source-item">
-                          <div style={{ minWidth: 0 }}>
-                            <div className="mono" style={{ fontSize: '0.8rem', fontWeight: 600 }}>
-                              {s.workspaceLabel ? `${s.workspaceLabel} · ` : ''}
-                              {s.sessionId.slice(0, 28)}
-                            </div>
+                          <div className="related-session">
+                            <SessionIdentity session={s} />
                             <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
-                              {s.date} · {s.messageCount} 次调用
+                              {s.clientLabel} · {s.date} · {s.messageCount} 次调用
                             </div>
                           </div>
                           <div className="mono" style={{ fontSize: '0.78rem', textAlign: 'right' }}>
@@ -206,7 +210,7 @@ export function ModelDetailDialog({
                   </div>
                 )}
               </>
-            ) : null}
+            ) : <p role="alert">无法加载该分组的明细，请重扫后再试。</p>}
           </div>
         </div>
       )}

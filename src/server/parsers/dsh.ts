@@ -8,10 +8,9 @@ import {
   safeNonNegInt,
   toLocalDateAndHour,
 } from '../utils/paths.js';
-import { decompressZstdAllFrames, isZstdBuffer } from '../utils/zstd.js';
 
-const MAX_FILE_BYTES = 128 * 1024 * 1024;
-const MAX_LINE_CHARS = 16 * 1024 * 1024;
+import { logLines, parseObject } from '../utils/log.js';
+import { SessionTitle } from '../utils/title.js';
 
 /** Extract DSH version priority from filename so session.v4 wins over session.v3 / session.jsonl. */
 export function dshVersionRank(filePath: string): number {
@@ -39,21 +38,8 @@ export function parseDshFile(filePath: string): UnifiedMessage[] {
   } catch {
     return [];
   }
-  if (!stat.isFile() || stat.size === 0 || stat.size > MAX_FILE_BYTES) return [];
-
-  let text: string;
-  try {
-    const buf = fs.readFileSync(filePath);
-    if (isZstdBuffer(buf)) {
-      const dec = decompressZstdAllFrames(buf);
-      text = dec.buffer.toString('utf8');
-    } else {
-      text = buf.toString('utf8');
-    }
-  } catch {
-    return [];
-  }
-
+  if (!stat.isFile() || stat.size === 0) return [];
+  const title = new SessionTitle();
   let sessionId = path.basename(path.dirname(filePath)) || 'unknown';
   let workspaceKey: string | undefined;
   let workspaceLabel: string | undefined;
@@ -65,16 +51,10 @@ export function parseDshFile(filePath: string): UnifiedMessage[] {
   let lastSettlement: { turn: number; step: number; index: number } | null = null;
   const seenKeys = new Set<string>();
 
-  const lines = text.split(/\r?\n/);
-  for (const rawLine of lines) {
-    if (!rawLine || rawLine.length > MAX_LINE_CHARS) continue;
-    let ev: Record<string, unknown>;
-    try {
-      ev = JSON.parse(rawLine) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
+  let replay = false;
+  for (const rawLine of logLines(filePath)) {
+    const ev = parseObject(rawLine);
+    if (!ev) continue;
     const type = typeof ev.type === 'string' ? ev.type : '';
     const data = (ev.data as Record<string, unknown> | undefined) ?? {};
 
@@ -85,11 +65,17 @@ export function parseDshFile(filePath: string): UnifiedMessage[] {
         workspaceKey = ws.key;
         workspaceLabel = ws.label;
       }
+      title.set(ev.title);
       const sl = safeNonNegInt(ev.seedLength);
+      replay = ev.isSeeded === true && !sl;
       if (sl > 0) seedLength = sl;
       continue;
     }
 
+    if (type === 'session/end-seed') { replay = false; continue; }
+    if (replay || (typeof ev.seq === 'number' && ev.seq < seedLength)) continue;
+    if (type === 'session/title') title.set(data.title);
+    if (type === 'user/message') title.user(data.content);
     if (type === 'request/header') {
       const header = data.header as Record<string, unknown> | undefined;
       const cfg = header?.config as Record<string, unknown> | undefined;
@@ -117,10 +103,6 @@ export function parseDshFile(filePath: string): UnifiedMessage[] {
       continue;
     }
 
-    // Fork boundary guard: inherited parent rows have seq < seedLength
-    if (seedLength > 0 && typeof ev.seq === 'number' && ev.seq < seedLength) {
-      continue;
-    }
 
     const usage =
       (data.usage as Record<string, unknown> | undefined) ??
@@ -154,9 +136,9 @@ export function parseDshFile(filePath: string): UnifiedMessage[] {
       (typeof replayResp?.model === 'string' && replayResp.model.trim()) ||
       (typeof sourceObj?.model === 'string' && sourceObj.model.trim()) ||
       fallbackModel ||
-      'deepseek-chat';
+      'unknown';
 
-    if (isPlaceholderOrSyntheticModel(rawModel)) continue;
+    if (rawModel !== 'unknown' && isPlaceholderOrSyntheticModel(rawModel)) continue;
 
     const rawProvider =
       (typeof sourceObj?.provider === 'string' && sourceObj.provider.trim()) || fallbackProvider;
@@ -174,7 +156,8 @@ export function parseDshFile(filePath: string): UnifiedMessage[] {
         ? `dsh:${sessionId}:${type}:${turn}:${step}:${tsMs}`
         : `dsh:${sessionId}:${type}:${tsMs}:${input}:${output}:${cacheRead}`;
 
-    if (seenKeys.has(dedupKey)) continue;
+    const sameStep = lastSettlement && lastSettlement.turn === turn && lastSettlement.step === step;
+    if (seenKeys.has(dedupKey) && !sameStep) continue;
     seenKeys.add(dedupKey);
 
     const unified: UnifiedMessage = {
@@ -194,7 +177,7 @@ export function parseDshFile(filePath: string): UnifiedMessage[] {
         cacheWrite1h: 0,
         reasoning,
       },
-      cacheDataComplete: true,
+      cacheDataComplete: usage.cacheReadTokens != null,
       costUsd: 0,
       costSource: 'unpriced',
       agentRole: type === 'compaction/summary' ? 'compaction' : undefined,
@@ -222,5 +205,5 @@ export function parseDshFile(filePath: string): UnifiedMessage[] {
     }
   }
 
-  return messages;
+  return title.apply(messages);
 }

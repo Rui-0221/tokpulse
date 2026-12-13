@@ -1,10 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { HourlyBucket, TimelineBucket } from '../../shared/types.js';
 import { formatCompactTokens, formatHitRate, formatUsd } from '../utils/format.js';
 
 interface CadenceChartProps {
   timeline: TimelineBucket[];
-  hourly: HourlyBucket[];
+  hourly?: HourlyBucket[];
 }
 
 type ChartMode = 'tokens' | 'cost' | 'hourly';
@@ -13,9 +13,23 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
   const [mode, setMode] = useState<ChartMode>('tokens');
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
-  const width = 760;
-  const height = 260;
-  const padLeft = 52;
+  const id = useId();
+  const byHour = timeline[0]?.hour !== undefined;
+  const frame = useRef<HTMLElement>(null);
+  const [width, setWidth] = useState(760);
+  useEffect(() => {
+    const el = frame.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([size]) => {
+      if (size) setWidth(Math.max(292, Math.min(850, Math.floor(size.contentRect.width))));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => { setHoveredIdx(null); }, [timeline]);
+  const narrow = width < 475;
+  const height = narrow ? 210 : 260;
+  const padLeft = mode === 'cost' ? 64 : 52;
   const padRight = 18;
   const padTop = 20;
   const padBottom = 30;
@@ -23,13 +37,13 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
   const plotH = height - padTop - padBottom;
 
   const series = useMemo(() => {
-    if (mode === 'hourly') {
+    if (mode === 'hourly' && hourly) {
       return hourly.map((h) => ({
         label: `${String(h.hour).padStart(2, '0')}:00`,
-        shortLabel: h.hour % 4 === 0 ? `${String(h.hour).padStart(2, '0')}h` : '',
+        shortLabel: h.hour % (narrow ? 6 : 4) === 0 ? `${String(h.hour).padStart(2, '0')}h` : '',
         total: h.tokens,
         costUsd: h.costUsd,
-        cacheRead: h.tokens,
+        cacheRead: 0,
         input: 0,
         cacheWrite: 0,
         output: 0,
@@ -38,11 +52,12 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
       }));
     }
     const sliced = timeline.length > 90 ? timeline.slice(-90) : timeline;
-    const step = Math.max(1, Math.ceil(sliced.length / 7));
+    const step = Math.max(1, Math.ceil(sliced.length / (narrow ? 4 : 7)));
     return sliced.map((d, idx) => ({
-      label: d.date,
+      label: d.hour === undefined ? d.date : d.date + ' ' + String(d.hour).padStart(2, '0') + ':00',
       shortLabel:
-        idx === 0 || idx === sliced.length - 1 || idx % step === 0 ? d.date.slice(5) : '',
+        d.hour !== undefined ? (idx % (narrow ? 6 : 4) === 0 ? String(idx).padStart(2, '0') + ':00' : '') :
+        idx % step === 0 ? d.date.slice(5) : '',
       total: d.totalTokens,
       costUsd: d.costUsd,
       cacheRead: d.cacheRead,
@@ -52,7 +67,7 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
       hitRate: d.cacheHitRate,
       messages: d.messageCount,
     }));
-  }, [mode, timeline, hourly]);
+  }, [mode, timeline, hourly, narrow]);
 
   const maxVal = useMemo(() => {
     let max = 0;
@@ -70,15 +85,16 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
 
   const count = Math.max(1, series.length);
   const slotW = plotW / count;
-  const barW = Math.max(3, Math.min(26, slotW * 0.64));
+  const barW = Math.max(1, Math.min(26, slotW * 0.64));
   const hovered = hoveredIdx !== null ? series[hoveredIdx] ?? null : null;
 
   // Smooth Cache Hit % rhythm spline overlay (maps 0..100% smoothly across plotH)
   const hitCurvePath = useMemo(() => {
-    const pts: Array<{ x: number; y: number }> = [];
+    const pts: Array<{ index: number; x: number; y: number }> = [];
     series.forEach((d, i) => {
       if (d.hitRate !== null && d.total > 0) {
         pts.push({
+          index: i,
           x: padLeft + i * slotW + slotW / 2,
           y: padTop + plotH * (1 - Math.max(0, Math.min(1, d.hitRate))),
         });
@@ -89,23 +105,25 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
     for (let i = 1; i < pts.length; i++) {
       const prev = pts[i - 1]!;
       const curr = pts[i]!;
+      if (curr.index !== prev.index + 1) {
+        dPath += ' M' + curr.x + ',' + curr.y;
+        continue;
+      }
       const cx = ((prev.x + curr.x) / 2).toFixed(1);
       dPath += ` C${cx},${prev.y.toFixed(1)} ${cx},${curr.y.toFixed(1)} ${curr.x.toFixed(1)},${curr.y.toFixed(1)}`;
     }
     return dPath;
-  }, [series, slotW, plotH]);
+  }, [series, slotW, plotH, padLeft]);
 
   return (
-    <section className="card panel-body stagger-item" aria-label="用量与成本节律趋势">
+    <section ref={frame} className="card panel-body stagger-item" aria-label="用量与成本节律趋势">
       <div className="panel-header">
         <div className="panel-title-group">
           <h2 className="panel-title">节律趋势</h2>
           <p className="panel-subtitle">
-            {mode === 'tokens'
-              ? '按日堆叠展示缓存读取、新鲜输入、写缓存与输出，叠加缓存命中率节律曲线'
-              : mode === 'cost'
-                ? '按日估算 API 成本（美元，含整单长上下文阶梯计价）'
-                : '24 小时时段 Token 活跃节律分布'}
+            {mode === 'hourly' ? '按本地钟点汇总 Token 吞吐' :
+              (byHour ? '按小时' : timeline.length > 90 ? '最近 90 个活跃日' : '按日') +
+              (mode === 'tokens' ? ' · Token 构成与缓存命中率' : ' · 估算成本（美元）')}
           </p>
         </div>
 
@@ -132,6 +150,7 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
           >
             成本 USD
           </button>
+          {hourly && (
           <button
             type="button"
             className="segmented-btn"
@@ -143,6 +162,7 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
           >
             24h 节律
           </button>
+          )}
         </div>
       </div>
 
@@ -179,26 +199,36 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
             className="chart-svg"
             viewBox={`0 0 ${width} ${height}`}
             role="img"
-            aria-label="Token 与成本趋势柱状图"
+            tabIndex={0}
+            onFocus={() => setHoveredIdx(0)}
+            onBlur={() => setHoveredIdx(null)}
+            onKeyDown={event => {
+              if (event.key === 'Escape') setHoveredIdx(null);
+              if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+              event.preventDefault();
+              const delta = event.key === 'ArrowLeft' ? -1 : 1;
+              setHoveredIdx(i => ((i ?? 0) + delta + count) % count);
+            }}
+            aria-label="Token 与成本趋势柱状图，可用左右箭头查看分桶明细"
           >
             <defs>
-              <linearGradient id="tpGradCacheRead" x1="0" y1="0" x2="0" y2="1">
+              <linearGradient id={id + 'tpGradCacheRead'} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" style={{ stopColor: 'var(--svg-cache-1)' }} />
                 <stop offset="100%" style={{ stopColor: 'var(--svg-cache-2)' }} />
               </linearGradient>
-              <linearGradient id="tpGradInput" x1="0" y1="0" x2="0" y2="1">
+              <linearGradient id={id + 'tpGradInput'} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" style={{ stopColor: 'var(--svg-input-1)' }} />
                 <stop offset="100%" style={{ stopColor: 'var(--svg-input-2)' }} />
               </linearGradient>
-              <linearGradient id="tpGradWrite" x1="0" y1="0" x2="0" y2="1">
+              <linearGradient id={id + 'tpGradWrite'} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" style={{ stopColor: 'var(--svg-write-1)' }} />
                 <stop offset="100%" style={{ stopColor: 'var(--svg-write-2)' }} />
               </linearGradient>
-              <linearGradient id="tpGradOutput" x1="0" y1="0" x2="0" y2="1">
+              <linearGradient id={id + 'tpGradOutput'} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" style={{ stopColor: 'var(--svg-output-1)' }} />
                 <stop offset="100%" style={{ stopColor: 'var(--svg-output-2)' }} />
               </linearGradient>
-              <linearGradient id="tpGradPrimaryBar" x1="0" y1="0" x2="0" y2="1">
+              <linearGradient id={id + 'tpGradPrimaryBar'} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" style={{ stopColor: 'var(--svg-primary-1)' }} />
                 <stop offset="55%" style={{ stopColor: 'var(--svg-primary-2)' }} />
                 <stop offset="100%" style={{ stopColor: 'var(--svg-primary-3)' }} />
@@ -255,7 +285,7 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
                   <g
                     key={d.label}
                     opacity={opacity}
-                    onMouseEnter={() => setHoveredIdx(i)}
+                    onPointerEnter={() => setHoveredIdx(i)} onClick={() => setHoveredIdx(i)}
                     style={{ cursor: 'crosshair' }}
                   >
                     <rect
@@ -272,7 +302,7 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
                         width={barW}
                         height={h}
                         rx={Math.min(5, barW / 2)}
-                        fill="url(#tpGradPrimaryBar)"
+                        fill={`url(#${id}tpGradPrimaryBar)`}
                       />
                     )}
                   </g>
@@ -280,10 +310,10 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
               }
 
               const segments = [
-                { val: d.cacheRead, fill: 'url(#tpGradCacheRead)' },
-                { val: d.input, fill: 'url(#tpGradInput)' },
-                { val: d.cacheWrite, fill: 'url(#tpGradWrite)' },
-                { val: d.output, fill: 'url(#tpGradOutput)' },
+                { val: d.cacheRead, fill: `url(#${id}tpGradCacheRead)` },
+                { val: d.input, fill: `url(#${id}tpGradInput)` },
+                { val: d.cacheWrite, fill: `url(#${id}tpGradWrite)` },
+                { val: d.output, fill: `url(#${id}tpGradOutput)` },
               ];
               let cursorY = padTop + plotH;
 
@@ -291,7 +321,7 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
                 <g
                   key={d.label}
                   opacity={opacity}
-                  onMouseEnter={() => setHoveredIdx(i)}
+                  onPointerEnter={() => setHoveredIdx(i)} onClick={() => setHoveredIdx(i)}
                   style={{ cursor: 'crosshair' }}
                 >
                   <rect
@@ -340,6 +370,10 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
               />
             )}
 
+            {mode === 'tokens' && series.map((p, i) => p.hitRate !== null && (
+              <circle key={p.label} cx={padLeft + (i + 0.5) * slotW} cy={padTop + plotH * (1 - p.hitRate)}
+                r="2.4" fill="var(--svg-curve)" pointerEvents="none" />
+            ))}
             {/* Hovered hit-rate beacon */}
             {mode === 'tokens' && hoveredIdx !== null && hovered && hovered.hitRate !== null && hovered.total > 0 && (
               <circle
@@ -372,7 +406,7 @@ export function CadenceChart({ timeline, hourly }: CadenceChartProps) {
           </svg>
 
           {hovered && (
-            <div className="chart-tooltip" role="status" aria-live="polite">
+            <div className="chart-tooltip" style={(hoveredIdx ?? 0) >= count / 2 ? {left:8,right:'auto'} : undefined} role="status" aria-live="polite">
               <div className="chart-tooltip-date">
                 <span>{hovered.label}</span>
                 <span className="mono">{formatUsd(hovered.costUsd)}</span>
